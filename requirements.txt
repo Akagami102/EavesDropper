@@ -1,0 +1,9 @@
+fastapi==0.141.1
+uvicorn==0.52.1
+python-multipart==0.0.32
+openai-whisper==20250625
+torch==2.8.0
+transformers==4.53.0
+jiwer==4.0.0
+pillow==12.2.0
+

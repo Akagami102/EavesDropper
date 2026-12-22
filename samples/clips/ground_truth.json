@@ -1,0 +1,15 @@
+{
+  "clips": [
+    {
+      "video": "sample.mp4",
+      "events": [
+        {
+          "label": "Speech",
+          "start": 0.0,
+          "end": 14.2
+        }
+      ]
+    }
+  ]
+}
+
