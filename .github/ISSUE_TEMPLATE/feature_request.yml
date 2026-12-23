@@ -1,0 +1,53 @@
+name: Feature Request
+description: Suggest an enhancement or new capability for Eavesdropper
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to Eavesdropper! Please describe the problem and your proposed approach.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem or limitation does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like this to work.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Primary area
+      options:
+        - Web UI / Timeline (app.py)
+        - REST API (app.py)
+        - Pipeline module (pipeline/)
+        - CLI runner (run_samples.py)
+        - Evaluation (evaluate.py)
+        - Security / Hardening
+        - Testing / CI
+        - Documentation
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add references, examples, or notes about offline/local compatibility.
