@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Comprehensive open-source documentation in `README.md` covering architecture, verified API endpoints, CLI flags, configuration constants, testing/evaluation, security notes, and known limitations.
-- Community and repository health files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue templates, and pull request template.
+- Community and repository health files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE` (MIT), GitHub issue templates, and pull request template.
 
 ## [0.1.0] - 2026-12-23
 

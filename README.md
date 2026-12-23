@@ -369,6 +369,7 @@ Eavesdropper/
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
+├── LICENSE
 ├── SECURITY.md
 └── README.md
 ```
@@ -478,9 +479,7 @@ Contributions are welcome—especially documentation improvements, bug fixes, au
 
 ## License
 
-No `LICENSE` file is currently included in this repository. All rights remain reserved by the author until a license is formally added.
-
-> **Recommended license:** **MIT License** (simple, permissive, and standard for open-source Python tools). Approval from the repository owner is required before adding a `LICENSE` file.
+This project is licensed under the [MIT License](LICENSE). Copyright (c) 2026 Aditya.
 
 ---
 
