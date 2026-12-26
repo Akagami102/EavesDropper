@@ -44,11 +44,11 @@ By participating in this project, you agree to abide by the [Code of Conduct](CO
 
 ## Verification
 
-There is currently no automated unit test suite (e.g., `pytest`) in this repository. Before opening a pull request, run the checks that apply to your change:
+Before opening a pull request, run the checks that apply to your change:
 
 ```bash
-# 1. Syntax check across Python modules
-python -m py_compile app.py evaluate.py run_samples.py pipeline/*.py
+# 1. Automated tests (pip install -r requirements-dev.txt)
+python -m pytest
 
 # 2. Optional: run the CLI pipeline on the bundled sample clip
 python run_samples.py samples/clips --skip-vision

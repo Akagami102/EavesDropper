@@ -17,6 +17,7 @@ Eavesdropper is a self-hosted web application and modular Python pipeline that t
 - [Configuration & Environment Variables](#configuration--environment-variables)
 - [Running the Project](#running-the-project)
 - [Usage Examples](#usage-examples)
+- [Live Camera Monitoring](#live-camera-monitoring)
 - [API Documentation](#api-documentation)
 - [Project Directory Structure](#project-directory-structure)
 - [Testing & Evaluation](#testing--evaluation)
@@ -48,8 +49,9 @@ All streams are fused into sequential segments and rendered in an interactive br
 
 ## Key Features
 
+- **Live Camera Monitoring:** Watches RTSP/HTTP cameras, keeps a daily transcript, and raises alerts for suspicious activity. See [Live Camera Monitoring](#live-camera-monitoring).
 - **No API Keys for Inference:** Speech transcription, sound classification, visual verification, and scene captioning all run locally.
-- **Timed Subtitle Export:** Generates character-proportional SubRip (`.srt`), WebVTT (`.vtt`), and JSON cues wrapped to 42 characters per line (2 lines per cue).
+- **Timed Subtitle Export:** Generates word-timed SubRip (`.srt`), WebVTT (`.vtt`), and JSON cues wrapped to 42 characters per line (2 lines per cue).
 - **Non-Speech Sound Detection:** Runs AST over 2-second sliding windows (1-second hop), keeps top-3 predictions above the confidence threshold, removes ignored generic labels, merges contiguous occurrences, and drops short blips.
 - **Audio-Visual Match Verification:** Uses CLIP image-text similarity with softmax scoring over a target prompt and five distractor prompts to label each sound event as `audio-visual` or `audio-only`.
 - **Context-Aware Scene Captioning:** Batches frames (default: 4 frames per scene) and sends the middle frame—plus nearby transcribed speech—to a local Ollama vision-language model for 1–2 sentence descriptions.
@@ -83,7 +85,7 @@ A sample test video clip is included at [`samples/clips/sample.mp4`](samples/cli
 | Scene Captioning | Ollama + Vision Model | Default: `qwen3-vl:4b` | Local HTTP VLM API at `localhost:11434` |
 | Media Processing | `ffmpeg` / `ffprobe` | System binary | Metadata, JPEG frame extraction, 16 kHz mono WAV |
 | Evaluation Metric | `jiwer` | `4.0.0` | Word Error Rate (WER) calculation |
-| Frontend | Embedded HTML / CSS / JS | Served from `app.py` | Upload form, job queue, synced timeline viewer |
+| Frontend | Embedded HTML / CSS / JS | Served from `app.py` and `static/` | Upload form, job queue, synced timeline viewer |
 
 ---
 
@@ -92,7 +94,7 @@ A sample test video clip is included at [`samples/clips/sample.mp4`](samples/cli
 ```mermaid
 flowchart TD
     V[Uploaded Video File] --> M["pipeline/frames.py<br/>ffprobe metadata + ffmpeg extraction"]
-    M --> F["JPEG Frames<br/>(scaled 1280px wide, default 2 fps)"]
+    M --> F["JPEG Frames<br/>(up to 1280px wide, default 2 fps)"]
     M --> A["Audio Track<br/>(16 kHz mono 16-bit PCM WAV)"]
 
     A --> W["pipeline/asr.py<br/>Whisper ASR"]
@@ -117,14 +119,14 @@ flowchart TD
 ### Processing Pipeline (`run_pipeline` in `app.py`)
 
 1. **Metadata (`pipeline/frames.py`):** Reads resolution, duration, and audio stream presence via `ffprobe`.
-2. **Frame Extraction (`pipeline/frames.py`):** Extracts JPEG frames scaled to 1280 px wide at the configured `fps` (default: `2.0`).
+2. **Frame Extraction (`pipeline/frames.py`):** Extracts JPEG frames, at most 1280 px wide, at the configured `fps` (default: `2.0`).
 3. **Audio Transcription (`pipeline/asr.py`):** Extracts 16 kHz mono WAV audio and transcribes timestamped speech segments with Whisper (if `skip_audio` is off and audio exists).
 4. **Scene Description (`pipeline/visual.py`):** Groups frames into batches (default: `4`) and sends the middle frame with up to 300 characters of nearby speech (±10 s) to Ollama's `/api/generate` endpoint.
 5. **Multimodal Fusion & Event Localization (`pipeline/fusion.py`, `pipeline/audio_events.py`, `pipeline/visual.py`):**
    - Merges scene descriptions and speech into chained chronological segments.
    - Detects audio events with AST, filters generic/low-confidence labels, merges consecutive windows, and drops short events.
    - Verifies each event's frames with CLIP against the mapped label prompt plus five distractor prompts (`an empty room`, `a landscape`, `text on a screen`, `a person sitting silently`, `something else`).
-6. **Subtitle Generation (`pipeline/subtitles.py`):** Builds `.srt`, `.vtt`, and JSON cue arrays using character-proportional timing across wrapped lines.
+6. **Subtitle Generation (`pipeline/subtitles.py`):** Builds `.srt`, `.vtt`, and JSON cue arrays timed from Whisper's word timestamps, falling back to character-proportional timing.
 
 ---
 
@@ -222,8 +224,10 @@ python app.py --host 127.0.0.1 --port 8400
 
 | Flag | Default | Description |
 |---|---|---|
-| `--host` | `0.0.0.0` | Interface address to bind |
+| `--host` | `127.0.0.1` | Interface address to bind. Use `0.0.0.0` to allow other devices on your network |
 | `--port` | `8400` | HTTP port to listen on |
+| `--max-upload-mb` | `4096` | Largest accepted upload |
+| `--alert-webhook` | `ALERT_WEBHOOK` env var | URL that receives camera alerts |
 
 Open `http://localhost:8400` in your browser. Visit `http://localhost:8400/setup` for the built-in dependency setup guide.
 
@@ -299,6 +303,48 @@ curl -O http://localhost:8400/api/job/<job_id>/data.json
 
 ---
 
+## Live Camera Monitoring
+
+Open `http://localhost:8400/live`, name the camera and enter its address, for example `rtsp://user:password@192.168.1.20:554/stream`. A path to a video file also works and plays at normal speed, which is the easiest way to try it.
+
+For every clip of roughly 10 seconds, Eavesdropper:
+
+1. Transcribes speech, detects sounds and logs both with the time.
+2. Scores the frames for suspicious activity with CLIP and a small classifier.
+3. Flags alarming sounds (gunshot, scream, breaking glass, alarm) and phrases ("help me", "stop him").
+4. If Ollama is running, asks the vision model to describe the clip and confirm or reject the video match. It cannot reject a sound or speech alert.
+5. Saves the clip when there is an alert, and deletes it otherwise.
+
+Everything is stored in `recordings/<camera>/`: one `.jsonl` log per day, plus alert clips. Nothing there is deleted automatically.
+
+**Alerts on your phone:** install the [ntfy](https://ntfy.sh) app, subscribe to a topic with a hard-to-guess name, then run:
+
+```bash
+python app.py --alert-webhook https://ntfy.sh/<your-topic>
+```
+
+Discord webhook URLs work too. Only the alert text is sent, never video or audio, but it does leave your computer and may quote what was said. Without a webhook, alerts appear on the page and as browser notifications while it is open.
+
+### Accuracy
+
+<!--ACCURACY-->
+
+### Training on your own footage
+
+```bash
+python train_anomaly.py data/
+```
+
+`data/` needs one folder per class, with ordinary footage in a folder starting with `Normal`. Each class needs at least 5 videos; use far more in practice. The most useful thing to add is **ordinary footage from your own camera**, because false alarms depend mostly on the scene. The script prints results on held-out videos, and `--false-alarms-per-hour` sets the trade-off between missed incidents and false alarms.
+
+### Before you use it
+
+- Treat alerts as a prompt to look at the clip, never as proof that someone did something.
+- It is not a replacement for an alarm system or for calling emergency services.
+- Recording people, and especially their conversations, is regulated in many places. Check your local rules and put up a notice.
+
+---
+
 ## API Documentation
 
 ### Web Views
@@ -307,21 +353,29 @@ curl -O http://localhost:8400/api/job/<job_id>/data.json
 |---|---|---|
 | `GET` | `/` | Home page, dependency status checks, upload form, and job queue |
 | `GET` | `/view/{job_id}` | Processing progress page (auto-refreshes) or interactive results timeline |
+| `GET` | `/live` | Live cameras, alerts and transcripts |
 | `GET` | `/setup` | Built-in installation guide for ffmpeg, Whisper, and Ollama |
 
 ### JSON & File Endpoints
 
 | Method | Path | Response / Purpose |
 |---|---|---|
-| `POST` | `/api/submit` | Uploads video via `multipart/form-data`, starts background thread, returns `{"job_id", "filename"}` |
+| `POST` | `/api/submit` | Uploads video via `multipart/form-data`, queues the job, returns `{"job_id", "filename"}` |
 | `GET` | `/api/jobs` | Lists all in-memory jobs with status, progress, creation time, and last log line |
 | `GET` | `/api/job/{job_id}` | Returns job metadata, `status`, `step` (0–5), `progress` (0–100), `last_log`, and `error` (`404` if missing) |
+| `DELETE` | `/api/job/{job_id}` | Deletes a job, its video and its results (`409` while running) |
 | `GET` | `/api/job/{job_id}/log` | Returns `{"log": [...]}` execution log lines |
 | `GET` | `/api/job/{job_id}/subtitles.srt` | Downloads generated SubRip subtitles (`application/x-subrip`) |
 | `GET` | `/api/job/{job_id}/subtitles.vtt` | Downloads generated WebVTT subtitles (`text/vtt`) |
-| `GET` | `/api/job/{job_id}/data.json` | Downloads complete job JSON (`video`, `segments`, `subtitles`, `speech_segments`, `events`, optional `event_error`) |
+| `GET` | `/api/job/{job_id}/data.json` | Downloads complete job JSON (`video`, `segments`, `subtitles`, `speech_segments`, `events`, optional `event_error` and `vision_error`) |
 | `GET` | `/video/{job_id}` | Streams the uploaded video with HTTP `Range` (`206 Partial Content`) support |
 | `GET` | `/frame/{job_id}/{filename}` | Serves an extracted JPEG frame image |
+| `GET` | `/api/live` | Lists cameras and their status |
+| `POST` | `/api/live` | Starts a camera. JSON: `name`, `source`, optional `whisper_model`, `vision` (`off`, `alerts`, `all`), `vision_model`, `chunk_seconds` |
+| `POST` | `/api/live/{camera_id}/stop` | Stops a camera and keeps its log |
+| `GET` | `/api/live/{camera_id}/log?date=YYYY-MM-DD` | One day of records, newest first |
+| `GET` | `/api/live/{camera_id}/transcript.txt?date=YYYY-MM-DD` | Downloads a day's transcript |
+| `GET` | `/api/live/{camera_id}/clips/{filename}` | Plays the clip saved for an alert |
 
 #### `POST /api/submit` Form Fields
 
@@ -331,8 +385,8 @@ curl -O http://localhost:8400/api/job/<job_id>/data.json
 | `video_type` | No | `"general"` | UI video category option |
 | `vision_model` | No | `"qwen3-vl:4b"` | Ollama model identifier |
 | `whisper_model` | No | `"base"` | Whisper model size |
-| `fps` | No | `"2"` | Frame extraction rate (parsed as `float`) |
-| `batch` | No | `"4"` | Frames per scene batch (parsed as `int`) |
+| `fps` | No | `"2"` | Frame extraction rate, 0.1 to 30 |
+| `batch` | No | `"4"` | Frames per scene batch, 1 to 64 |
 | `skip_audio` | No | `"0"` | `"1"` to skip Whisper ASR |
 | `skip_vision` | No | `"0"` | `"1"` to skip Ollama captioning |
 | `skip_events` | No | `"0"` | `"1"` to skip AST + CLIP event localization |
@@ -350,6 +404,8 @@ Eavesdropper/
 │   └── PULL_REQUEST_TEMPLATE.md    # Pull request checklist
 ├── pipeline/
 │   ├── __init__.py                 # Package exports
+│   ├── anomaly.py                  # Suspicious-activity scoring
+│   ├── live.py                     # Camera recording, analysis & logging
 │   ├── asr.py                      # Whisper speech transcription
 │   ├── audio_events.py             # AST sliding-window detection & merging
 │   ├── frames.py                   # ffprobe metadata & ffmpeg extraction
@@ -361,6 +417,10 @@ Eavesdropper/
 │       ├── ground_truth.json       # Reference sound event intervals
 │       ├── sample.mp4              # Sample video clip (~2.1 MB)
 │       └── sample.txt              # Reference transcript for WER
+├── static/                         # Live camera page and bundled fonts
+├── tests/                          # pytest suite (models are faked)
+├── live_routes.py                  # Live camera API
+├── train_anomaly.py                # Trains the suspicious-activity classifier
 ├── app.py                          # FastAPI server, worker threads & web UI
 ├── evaluate.py                     # WER (Whisper tiny/base/small) & t-IoU benchmark
 ├── run_samples.py                  # Headless CLI batch runner
@@ -378,7 +438,14 @@ Eavesdropper/
 
 ## Testing & Evaluation
 
-This repository does **not** currently include an automated unit test suite (such as `pytest`). You can verify syntax, run end-to-end sample processing, and run the evaluation script directly:
+### Automated Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests need `ffmpeg` but download no models, because inference is faked.
 
 ### Syntax Check
 
@@ -418,18 +485,17 @@ It prints a Markdown table containing:
 Eavesdropper is designed for **local single-user execution**. There is no `Dockerfile`, reverse-proxy config, or cloud deployment manifest in the repository.
 
 If you run it on a trusted LAN machine, bind only to the intended interface and keep the following architectural facts in mind:
-- Jobs are held in an **in-memory dictionary** (`JOBS`) and vanish when the process restarts.
-- Uploaded videos and extracted frames persist in the system temp directory (`<tempdir>/video-caption-uploads/`) with no automatic eviction.
-- Background jobs run on **daemon threads** without a bounded worker pool or job concurrency limit.
+- Finished jobs are saved next to their video and reload on restart. Queued and running jobs are lost.
+- Uploaded videos and extracted frames persist in the system temp directory (`<tempdir>/video-caption-uploads/`) until you delete the job.
+- Uploaded videos are processed **one at a time**. Live cameras run alongside them, each in its own thread.
 
 ---
 
 ## Security Considerations
 
-- **No authentication or authorization:** Anyone who can reach the bound port (`0.0.0.0:8400` by default) can upload videos, inspect jobs, and download outputs. Prefer `--host 127.0.0.1` for strictly local use.
-- **No upload size limit or cleanup:** `POST /api/submit` streams files directly to disk without enforcing a maximum size or scheduled cleanup.
-- **Frame endpoint path handling:** `/frame/{job_id}/{filename}` joins the filename directly with the job's frames directory via `os.path.join`; do not expose the server directly to untrusted networks.
-- **External web fonts in HTML UI:** Although all AI inference runs locally without API keys, the HTML pages include a `<link>` to Google Fonts (`fonts.googleapis.com`).
+- **No authentication or authorization:** Anyone who can reach the bound port can upload videos, inspect jobs, watch camera alerts and download outputs. The default `127.0.0.1` limits this to your computer.
+- **No scheduled cleanup:** Uploads and camera recordings stay on disk until you delete them.
+- **Camera passwords:** Stream addresses are kept in memory only, and passwords are hidden in the UI and logs.
 - **No secrets stored:** The repository contains no API keys, tokens, or credential files.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting instructions and full details.
@@ -443,9 +509,9 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting instructions and full
 - **Acoustic false positives:** AST can assign ambient noise or room acoustics to specific AudioSet classes despite `MIN_SCORE`, `MIN_EVENT_SEC`, and `IGNORE_LABELS` filtering.
 - **Approximate visual grounding:** CLIP measures image-to-text similarity rather than physical sound emission (for example, a visible silent instrument can still score highly against its prompt).
 - **External Ollama dependency:** Scene descriptions require a running local Ollama instance with the selected vision model pulled (use `--skip-vision` / `skip_vision=1` to bypass).
-- **Final short audio window skipped:** `pipeline/audio_events.py` skips trailing audio segments shorter than 2 seconds.
-- **No speaker diarization or live streaming:** The pipeline transcribes spoken text offline without identifying individual speakers.
-- **In-memory job state:** Restarting `app.py` clears the job queue history.
+- **No speaker diarization:** Speech is transcribed without identifying individual speakers.
+- **Restarts:** Restarting `app.py` drops queued and running jobs, and cameras must be started again.
+- **Live monitoring speed:** If analysis falls behind a camera, the oldest clips are skipped and marked in the log.
 
 ---
 
@@ -453,11 +519,8 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting instructions and full
 
 Planned improvements (not yet implemented):
 
-- Automated unit tests for `pipeline/` modules and API routes (e.g., `pytest`)
-- Hardening `/frame/{job_id}/{filename}` path validation, upload size limits, and automatic temp-file cleanup
-- Local font fallback so the web UI has zero external network requests when offline
 - Optional GPU device selection and batch-size controls for faster inference
-- Persistent job storage (e.g., SQLite) across server restarts
+- Automatic deletion of old recordings
 - Committed demo screenshots and reproducible benchmark results on a multi-clip evaluation set
 - Optional speaker diarization support
 

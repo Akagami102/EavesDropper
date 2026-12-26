@@ -1,0 +1,160 @@
+import http.server
+import threading
+
+import pytest
+import torch
+from conftest import SAMPLE
+
+import live_routes
+import train_anomaly
+from pipeline import anomaly, live
+
+OPTS = {"whisper_model": "base", "vision": "alerts", "vision_model": "x", "chunk_seconds": 5}
+THEFT = {"category": "theft", "source": "video", "score": 0.9, "reason": "r"}
+
+
+@pytest.fixture(autouse=True)
+def fake_models(monkeypatch):
+    monkeypatch.setattr(live, "detect_audio_events", lambda path: [
+        {"label": "Screaming", "start": 0, "end": 2, "score": 0.8}])
+    monkeypatch.setattr(live, "transcribe_audio", lambda path, model: [
+        {"start": 0, "end": 1, "text": "real words", "no_speech_prob": 0.1},
+        {"start": 1, "end": 2, "text": "Thank you.", "no_speech_prob": 0.9}])
+    monkeypatch.setattr(anomaly, "visual_candidate", lambda frames: dict(THEFT))
+    monkeypatch.setattr(anomaly, "review_clip", lambda *a: {
+        "description": "A person walks past.", "suspicious": False, "category": "none", "reason": ""})
+
+
+@pytest.fixture
+def webhook():
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/", received
+    server.shutdown()
+
+
+@pytest.fixture
+def clip(tmp_path):
+    path = tmp_path / "short.mp4"
+    live.run_tool(["ffmpeg", "-v", "error", "-i", str(SAMPLE), "-t", "3", "-c:v", "libx264",
+                   "-preset", "ultrafast", str(path)])
+    return path
+
+
+def test_file_is_recorded_logged_and_alerted(client, clip, tmp_path, monkeypatch, webhook):
+    url, received = webhook
+    monkeypatch.setattr(live_routes, "RECORDINGS_DIR", tmp_path / "rec")
+    monkeypatch.setattr(live_routes, "MONITORS", {})
+    monkeypatch.setattr(live_routes, "WEBHOOK", url)
+    started = client.post("/api/live", json={"name": "Front Door", "source": str(clip)})
+    assert started.json()["id"] == "front-door", started.text
+    assert client.post("/api/live", json={"name": "front door", "source": str(clip)}).status_code == 400
+    live_routes.MONITORS["front-door"].join(30)
+    camera = client.get("/api/live").json()["cameras"][0]
+    assert camera["status"] == "stopped" and camera["analysed"] == 1 and not camera["error"]
+
+    record = client.get("/api/live/front-door/log").json()["records"][0]
+    assert [s["text"] for s in record["speech"]] == ["real words"]
+    assert record["description"] == "A person walks past."
+    # The vision model rejected the video match, but cannot overrule a sound.
+    assert [a["category"] for a in record["alerts"]] == ["screaming"]
+    assert client.get(f"/api/live/front-door/clips/{record['clip']}").headers["content-type"] == "video/mp4"
+    assert "ALERT screaming" in client.get("/api/live/front-door/transcript.txt").text
+    assert len(received) == 1 and received[0].startswith("SCREAMING at Front Door")
+    assert not (tmp_path / "rec" / "front-door" / "incoming").exists()
+
+
+def test_failed_stage_is_reported_and_alert_kept(clip, monkeypatch):
+    def offline(*args):
+        raise RuntimeError("Ollama offline")
+    monkeypatch.setattr(anomaly, "review_clip", offline)
+    record = live.analyse_chunk(clip, OPTS)
+    assert record["errors"] == ["vision model: Ollama offline"]
+    assert record["alerts"][0]["category"] == "theft" and not record["alerts"][0]["verified"]
+
+
+def test_repeat_alerts_notify_once(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(live, "send_notification", lambda *a: sent.append(a))
+    monitor = live.CameraMonitor("a", str(SAMPLE), tmp_path, OPTS, "http://x")
+    alerts = [dict(THEFT, time="t") for _ in range(3)]
+    for alert in alerts:
+        monitor._notify(alert, {"errors": []})
+    assert len(sent) == 1 and [a["repeat"] for a in alerts] == [False, True, True]
+
+
+def test_slow_live_camera_drops_oldest_chunks(tmp_path):
+    monitor = live.CameraMonitor("a", "rtsp://u:secret@h/s", tmp_path, OPTS)
+    monitor.chunks.mkdir(parents=True)
+    for i in range(live.MAX_BACKLOG + 2):
+        (monitor.chunks / f"1_{i:06d}.mkv").write_bytes(b"")
+    done = []
+    monitor._process = lambda chunk: (done.append(chunk.name), monitor.stop(), monitor._recording_done.set())
+    monitor._analyse()
+    assert monitor.skipped == 2 and done == ["1_000002.mkv"]
+    assert "secret" not in str(monitor.snapshot())
+
+
+@pytest.mark.parametrize("source", ["file:///etc/passwd", "concat:a|b", "/etc/passwd", "missing.mp4", ""])
+def test_unsafe_sources_are_rejected(client, source):
+    assert client.post("/api/live", json={"name": "a", "source": source}).status_code == 400
+
+
+def test_unknown_or_unsafe_paths(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(live_routes, "RECORDINGS_DIR", tmp_path)
+    (tmp_path / "cam" / "clips").mkdir(parents=True)
+    for url in ("nope/log", "..%2F/log", "cam/clips/..%5C2026-01-01.jsonl", "cam/clips/x.mp4"):
+        assert client.get(f"/api/live/{url}").status_code == 404
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Somebody help me!", 1), ("Stop him, thief!", 1), ("Can you help me with this form", 1), ("nice weather", 0)])
+def test_speech_alerts(text, expected):
+    assert len(anomaly.speech_alerts([{"text": text}])) == expected
+
+
+def test_combining_verdicts():
+    yes = {"suspicious": True, "category": "none", "reason": "hides item"}
+    no = {"suspicious": False, "category": "none", "reason": ""}
+    assert anomaly.combine_alerts(THEFT, yes, [])[0] == {**THEFT, "reason": "hides item", "verified": True}
+    assert anomaly.combine_alerts(THEFT, no, []) == []
+    assert anomaly.combine_alerts(None, None, []) == []
+
+
+def test_training_learns_and_round_trips(tmp_path, monkeypatch):
+    torch.manual_seed(1)
+    direction = torch.nn.functional.normalize(torch.randn(64), dim=0)
+    items = []
+    for i in range(120):
+        windows = torch.nn.functional.normalize(torch.randn(12, 64), dim=1)
+        if i % 2:   # one suspicious window hidden among eleven normal ones
+            windows[i % 12] = direction
+        items.append({"name": f"{i}.mp4", "label": i % 2, "windows": windows})
+    held_out = {f"{i}.mp4" for i in range(30)}
+    train, validation, test = train_anomaly.split(items, 0, held_out)
+    names = [{item["name"] for item in part} for part in (train, validation, test)]
+    assert names[2] == held_out and not names[0] & names[1] and not names[0] & held_out
+
+    weight, bias = train_anomaly.fit(train, validation, 2, 40, 0)
+    normal = torch.cat(train_anomaly.window_scores(weight, bias, [v for v in validation if not v["label"]]))
+    threshold = train_anomaly.pick_threshold(normal, 1)
+    metrics = train_anomaly.evaluate(train_anomaly.window_scores(weight, bias, test),
+                                     [v["label"] for v in test], ["normal", "theft"], threshold)
+    assert metrics["video_auc"] > 0.95 and metrics["incidents_caught"] > 0.8
+
+    path = tmp_path / "head.pt"
+    torch.save({"weight": weight, "bias": bias, "classes": ["normal", "theft"], "threshold": threshold,
+                "clip_model": anomaly.CLIP_MODEL}, path)
+    monkeypatch.setattr(anomaly, "_head", None)
+    scores = anomaly.head_scores(anomaly.load_head(path), direction.repeat(20, 1))
+    assert scores["theft"] > threshold

@@ -7,8 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Live camera monitoring at `/live`: daily transcripts, suspicious-activity alerts with saved clips, and browser or webhook notifications.
+- `train_anomaly.py`, which trains the suspicious-activity classifier on labelled footage.
+- Finished jobs survive a restart and can be deleted from the job list.
+- Upload size limit (`--max-upload-mb`) and validation of file type, `fps`, `batch` and Whisper model.
+- `pytest` suite.
 - Comprehensive open-source documentation in `README.md` covering architecture, verified API endpoints, CLI flags, configuration constants, testing/evaluation, security notes, and known limitations.
 - Community and repository health files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE` (MIT), GitHub issue templates, and pull request template.
+
+### Changed
+- The server binds to `127.0.0.1` by default. Use `--host 0.0.0.0` for access from other devices.
+- Uploaded videos are processed one at a time.
+- Subtitle cues are timed from Whisper's word timestamps.
+- Fonts are bundled, so the web UI makes no external requests.
+
+### Fixed
+- A missing or failing Ollama no longer discards the transcript and sound events.
+- The page for a failed job shows the error instead of refreshing forever.
+- `/frame/{job_id}/{filename}` could serve files outside the frames folder.
+- Video `Range` requests with suffix or out-of-bounds ranges failed or returned wrong lengths.
+- Speech between two scenes was missing from both, and speech near a boundary was repeated.
+- Sounds in the last seconds of a video were ignored.
+- Long sound events loaded every frame into memory at once.
+- ffmpeg failures report the reason instead of an exit code.
 
 ## [0.1.0] - 2026-12-23
 

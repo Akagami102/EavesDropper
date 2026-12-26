@@ -55,6 +55,12 @@ def get_label_prompt(label: str) -> str:
     return f"a photo of {label}"
 
 
+def encode_image(path: str) -> str:
+    """Return an image file as base64 text for Ollama."""
+    with open(path, "rb") as image:
+        return base64.b64encode(image.read()).decode()
+
+
 def ask_ollama(payload: bytes) -> str:
     """Send one generate request to Ollama and return the response text."""
     req = urllib.request.Request(
@@ -104,13 +110,11 @@ def describe_frames(
         fp_dict = batch[len(batch) // 2]
 
         full_prompt = (f'The speaker is saying: "{speech[:300]}"\n\n{prompt}') if speech else prompt
-        with open(fp_dict["path"], "rb") as imgf:
-            img_b64 = base64.b64encode(imgf.read()).decode()
 
         payload = json.dumps({
             "model": model_name,
             "prompt": full_prompt,
-            "images": [img_b64],
+            "images": [encode_image(fp_dict["path"])],
             "stream": False,
             "think": False,
             "options": {"num_predict": 300, "repeat_penalty": 1.3},

@@ -1,10 +1,12 @@
 """Speech transcription using OpenAI Whisper."""
 
+import threading
 from pathlib import Path
 import whisper
 
 _model = None
 _model_name = None
+_lock = threading.Lock()   # Whisper models are not safe to share between threads
 
 
 def get_whisper_model(model_name: str):
@@ -20,13 +22,15 @@ def get_whisper_model(model_name: str):
 
 def transcribe_audio(audio_path: str | Path, model_name: str = "base") -> list[dict]:
     """Transcribe 16kHz mono audio into speech segments with per-word timestamps."""
-    res = get_whisper_model(model_name).transcribe(str(audio_path), word_timestamps=True)
+    with _lock:
+        res = get_whisper_model(model_name).transcribe(str(audio_path), word_timestamps=True)
     audio_segments = []
     for seg in res.get("segments", []):
         audio_segments.append({
             "start": float(seg["start"]),
             "end": float(seg["end"]),
             "text": seg["text"].strip(),
+            "no_speech_prob": float(seg.get("no_speech_prob", 0.0)),
             "words": [
                 {"word": w["word"], "start": float(w["start"]), "end": float(w["end"])}
                 for w in seg.get("words", [])

@@ -23,16 +23,20 @@ from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 import uvicorn
 
+import live_routes
+
 
 @asynccontextmanager
 async def lifespan(_app):
-    """Restore finished jobs from disk when the server starts."""
+    """Restore finished jobs on start, and stop cameras on shutdown."""
     load_jobs()
     yield
+    live_routes.stop_all()
 
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+app.include_router(live_routes.router)
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "video-caption-uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -517,6 +521,8 @@ def index():
         <div class="mini-timeline-label">Speech, sounds and the moments where a sound is also visible on screen.</div>
       </div>
     </div>
+
+    <a href="/live" class="job-open-link">Monitor a live camera →</a>
 
     <!-- Status pills -->
     <div class="status-row">{status_pills}</div>
@@ -1539,6 +1545,13 @@ def serve_frame(job_id: str, filename: str):
     return FileResponse(p) if p.is_file() else Response(status_code=404)
 
 
+@app.get("/live", response_class=HTMLResponse)
+def live_page():
+    """Render the live camera page."""
+    page = (Path(__file__).parent / "static" / "live.html").read_text(encoding="utf-8")
+    return HTMLResponse(page.replace("<!--FONTS-->", FONT_LINK).replace("/*THEME*/", THEME_CSS))
+
+
 @app.get("/setup", response_class=HTMLResponse)
 async def setup():
     return HTMLResponse(f"""<!DOCTYPE html>
@@ -1598,7 +1611,10 @@ if __name__ == "__main__":
     p.add_argument("--host", default="127.0.0.1",
                    help="Interface to bind. 0.0.0.0 lets other devices on your network connect.")
     p.add_argument("--max-upload-mb", type=int, default=MAX_UPLOAD_MB, help="Largest accepted upload in MB")
+    p.add_argument("--alert-webhook", default=live_routes.WEBHOOK,
+                   help="URL that receives camera alerts, e.g. https://ntfy.sh/<topic> or a Discord webhook")
     args = p.parse_args()
+    live_routes.WEBHOOK = args.alert_webhook
     MAX_UPLOAD_MB = args.max_upload_mb
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     print(f"\nEavesdropper")

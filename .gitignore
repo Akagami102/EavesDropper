@@ -17,3 +17,9 @@ Thumbs.db
 # Temporary and log files
 *.log
 *.tmp
+
+# Camera recordings, training data and generated outputs
+recordings/
+data/
+models/
+samples/results.json

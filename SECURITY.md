@@ -15,12 +15,11 @@ Eavesdropper is designed as a **local, single-user web application**—it is **n
 
 Please be aware of the following verified behaviors in the current implementation:
 
-- **Default network binding:** `app.py` binds to `0.0.0.0:8400` by default. Use `python app.py --host 127.0.0.1` when running on shared networks so only your local machine can reach it.
-- **No authentication or authorization:** All routes (`/`, `/api/*`, `/view/*`, `/video/*`, `/frame/*`) are unauthenticated.
-- **No upload size limits or automatic cleanup:** Uploaded videos and extracted frames are written under `<system temp dir>/video-caption-uploads/<job_id>/` and remain there until manually deleted.
-- **Frame serving path handling:** `/frame/{job_id}/{filename}` serves files using `os.path.join(j.get("frames_dir", ""), filename)` without explicit basename restriction. Do not expose the server to untrusted users.
+- **Default network binding:** `app.py` binds to `127.0.0.1:8400`, so only your computer can reach it. `--host 0.0.0.0` opens it to your network.
+- **No authentication or authorization:** All routes (`/`, `/live`, `/api/*`, `/view/*`, `/video/*`, `/frame/*`) are unauthenticated.
+- **No automatic cleanup:** Camera recordings are kept in `recordings/`. Uploaded videos and extracted frames are written under `<system temp dir>/video-caption-uploads/<job_id>/` and remain there until the job is deleted.
+- **Camera alerts:** With `--alert-webhook`, the alert text (which may quote speech) is sent to that URL. Nothing is sent otherwise.
 - **No API keys required:** All model inference runs locally (Whisper, AST, CLIP via PyTorch/Transformers, and Ollama at `http://localhost:11434`). Model weights are downloaded on first use from OpenAI / Hugging Face / Ollama.
-- **External fonts:** While media processing and AI inference stay local, the HTML templates link to Google Fonts (`fonts.googleapis.com`).
 
 ## Reporting a Vulnerability
 
@@ -38,7 +37,7 @@ You can expect an acknowledgment from the maintainer as soon as practical, and c
 
 ## Recommendations for Users
 
-- Run locally with `--host 127.0.0.1`.
+- Keep the default `--host 127.0.0.1` unless you need access from other devices.
 - Do not process untrusted videos from unknown sources on a privileged machine without isolation.
 - Periodically clear `<system temp dir>/video-caption-uploads/` if disk space is a concern.
 - Keep `ffmpeg`, Python packages, and Ollama up to date.
