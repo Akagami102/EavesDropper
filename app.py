@@ -6,8 +6,9 @@ and perform audio-visual event localization.
 Run: python app.py  (then open http://localhost:8400)
 """
 
-import base64, html, json, mimetypes, os, re, shutil, subprocess, textwrap
+import html, json, math, mimetypes, os, queue, re, shutil, subprocess
 import sys, tempfile, time, threading, uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -17,15 +18,32 @@ if hasattr(sys.stderr, "reconfigure"):
     try: sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception: pass
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from starlette.responses import Response
+from starlette.staticfiles import StaticFiles
 import uvicorn
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_app):
+    """Restore finished jobs from disk when the server starts."""
+    load_jobs()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "video-caption-uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 JOBS: dict = {}
+JOB_QUEUE: queue.Queue = queue.Queue()
+_worker_lock = threading.Lock()
+_worker = None
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+WHISPER_MODELS = {"tiny", "base", "small", "medium", "large", "turbo"}
+MAX_UPLOAD_MB = 4096
 
 # ─── Shared CSS (theme.css tokens + component styles) ─────────────────────────
 THEME_CSS = """
@@ -64,7 +82,11 @@ body{
 a{color:var(--mint2);text-decoration:none}
 """
 
-FONT_LINK = '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">'
+FONT_LINK = """<style>
+@font-face{font-family:'Inter';src:url(/static/fonts/inter.woff2) format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:'JetBrains Mono';src:url(/static/fonts/jetbrains-mono.woff2) format('woff2');font-weight:100 800;font-display:swap}
+@font-face{font-family:'Plus Jakarta Sans';src:url(/static/fonts/plus-jakarta-sans.woff2) format('woff2');font-weight:200 800;font-display:swap}
+</style>"""
 
 
 from pipeline.frames import extract_metadata, extract_frames, extract_audio
@@ -72,7 +94,7 @@ from pipeline.asr import transcribe_audio
 from pipeline.audio_events import detect_audio_events
 from pipeline.visual import describe_frames, visual_check
 from pipeline.fusion import merge_streams
-from pipeline.subtitles import build_subtitles, fmt_time, fmt_subtitle_time
+from pipeline.subtitles import build_subtitles, fmt_time
 
 
 def ensure_windows_path():
@@ -137,11 +159,54 @@ def get_ollama_models() -> list:
     except Exception: return []
 
 
+# ─── Job storage & queue ─────────────────────────────────────────────────────
+
+def save_job(job: dict):
+    """Write a finished job to disk so it survives a restart."""
+    path = UPLOAD_DIR / job["id"] / "job.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_jobs():
+    """Restore finished jobs saved by earlier runs, oldest first."""
+    found = []
+    for path in UPLOAD_DIR.glob("*/job.json"):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+            if job["id"] == path.parent.name and job["status"] in ("done", "error"):
+                found.append((path.stat().st_mtime, job))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Ignoring unreadable job {path}: {exc}")
+    for _, job in sorted(found, key=lambda item: item[0]):
+        JOBS.setdefault(job["id"], job)
+
+
+def _work():
+    while True:
+        job_id, video_path, opts = JOB_QUEUE.get()
+        if job_id in JOBS:  # deleted while it was still queued
+            run_pipeline(job_id, video_path, opts)
+
+
+def enqueue(job_id: str, video_path: str, opts: dict):
+    """Queue a job. One worker runs them in order so models never compete for memory."""
+    global _worker
+    with _worker_lock:
+        if _worker is None:
+            _worker = threading.Thread(target=_work, daemon=True)
+            _worker.start()
+    JOB_QUEUE.put((job_id, video_path, opts))
+
+
 # ─── Pipeline Execution ──────────────────────────────────────────────────────
 
 def run_pipeline(job_id: str, video_path: str, opts: dict):
     """Execute the multimodal captioning and event localization pipeline."""
-    job = JOBS[job_id]
+    job = JOBS.get(job_id)
+    if job is None:
+        return
     log = job["log"]
 
     def emit(msg):
@@ -154,7 +219,6 @@ def run_pipeline(job_id: str, video_path: str, opts: dict):
         audio_path = work_dir / "audio.wav"
         work_dir.mkdir(parents=True, exist_ok=True)
         frames_dir.mkdir(parents=True, exist_ok=True)
-        job["frames_dir"] = str(frames_dir)
 
         # 1. Video metadata
         emit("📹 [1/5] Reading video metadata...")
@@ -188,6 +252,7 @@ def run_pipeline(job_id: str, video_path: str, opts: dict):
 
         # 4. Vision analysis
         vision_results = []
+        vision_error = ""
         skip_vision = opts.get("skip_vision", False)
         if not skip_vision:
             model_name = opts.get("vision_model", "qwen3-vl:4b")
@@ -200,10 +265,20 @@ def run_pipeline(job_id: str, video_path: str, opts: dict):
                 emit(f"   Frame {fn}/{tot} ({fmt_time(ts)})...")
                 job["progress"] = round(fn / tot * 100)
 
-            vision_results = describe_frames(
-                frames, audio_segments, model_name=model_name, batch_size=batch_size,
-                progress_callback=on_progress
-            )
+            def on_caption_error(exc):
+                nonlocal vision_error
+                vision_error = f"Some scenes have no description: {exc}"
+                emit(f"   Caption failed: {exc}")
+
+            # Captions are optional: without Ollama, still deliver subtitles and events.
+            try:
+                vision_results = describe_frames(
+                    frames, audio_segments, model_name=model_name, batch_size=batch_size,
+                    progress_callback=on_progress, error_callback=on_caption_error
+                )
+            except Exception as exc:
+                vision_error = f"Scene descriptions unavailable: {exc}"
+                emit(f"   {vision_error}")
         else:
             emit("👁️  [4/5] Skipping vision"); job["step"] = 4
 
@@ -237,18 +312,25 @@ def run_pipeline(job_id: str, video_path: str, opts: dict):
         }
         if event_error:
             job["data"]["event_error"] = event_error
-        job["status"] = "done"; job["progress"] = 100
+        if vision_error:
+            job["data"]["vision_error"] = vision_error
         emit(f"✅ Done! {len(merged)} segments generated.")
+        job["progress"] = 100; job["status"] = "done"
     except Exception as e:
         import traceback
-        job["status"] = "error"; job["error"] = str(e)
+        job["error"] = str(e)
         emit(f"❌ Error: {e}\n{traceback.format_exc()}")
+        job["status"] = "error"
+    try:
+        save_job(job)
+    except OSError as e:
+        print(f"[{job_id}] Could not save job: {e}")
 
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse)
-async def index():
+def index():
     """Render the Eavesdropper home and upload interface."""
     ffmpeg_ok = check_ffmpeg()
     whisper_ok = check_whisper()
@@ -266,7 +348,10 @@ async def index():
         pill(ollama_ok, "Ollama is running" if ollama_ok else "Ollama offline")
     )
 
-    models_html = "".join(f'<option value="{m}"{"selected" if "qwen" in m else ""}>{m}</option>' for m in models) \
+    preferred = next((m for m in models if "qwen" in m), None)
+    models_html = "".join(
+        f'<option value="{html.escape(m)}"{" selected" if m == preferred else ""}>{html.escape(m)}</option>'
+        for m in models) \
         if models else '<option value="qwen3-vl:4b">qwen3-vl:4b (start Ollama first)</option>'
 
     return HTMLResponse(f"""<!DOCTYPE html>
@@ -385,6 +470,8 @@ async def index():
     .job-log-text{{font-size:.72rem;color:var(--mu);font-family:'JetBrains Mono',monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
     .job-open-link{{font-size:.8rem;font-weight:600;color:var(--mint2);white-space:nowrap;transition:color .2s}}
     .job-open-link:hover{{color:var(--lime)}}
+    .job-del{{background:none;border:0;color:var(--mu);cursor:pointer;font-size:.8rem;padding:.2rem .3rem;margin-left:.5rem}}
+    .job-del:hover{{color:var(--danger)}}
     .job-status-badge{{font-size:.72rem;padding:.2rem .5rem;border-radius:5px;font-weight:600;white-space:nowrap}}
     .job-status-badge.running{{background:rgba(16,185,129,.15);color:var(--mint2)}}
     .job-status-badge.queued{{background:rgba(251,191,36,.12);color:var(--amber)}}
@@ -650,6 +737,13 @@ async def index():
       `;
     }}
 
+    if (isErr) {{
+      actionHtml = `<a href="/view/${{j.id}}" class="job-open-link">View log</a>`;
+    }}
+    if (j.status !== 'running') {{
+      actionHtml += `<button type="button" class="job-del" title="Delete job and files" aria-label="Delete job" onclick="deleteJob('${{j.id}}')">✕</button>`;
+    }}
+
     const metaHtml = j.created ? `<div class="rj-meta">${{escapeHtml(j.created)}}</div>` : '';
 
     const inner = `
@@ -674,6 +768,19 @@ async def index():
   }}
 
   const activePollTimers = {{}};
+
+  async function deleteJob(jobId) {{
+    if (!confirm('Delete this job, its video and its results?')) return;
+    const res = await fetch('/api/job/' + jobId, {{ method: 'DELETE' }});
+    if (!res.ok && res.status !== 404) {{
+      const d = await res.json();
+      alert('Could not delete: ' + (d.error || 'unknown'));
+      return;
+    }}
+    clearInterval(activePollTimers[jobId]);
+    delete activePollTimers[jobId];
+    document.getElementById('job-' + jobId)?.remove();
+  }}
 
   function startPollingJob(jobId) {{
     if (activePollTimers[jobId]) return;
@@ -772,8 +879,37 @@ async def index():
 </html>""")
 
 
+def too_large() -> JSONResponse:
+    """Response for uploads over the size limit."""
+    return JSONResponse({"error": f"Video is larger than the {MAX_UPLOAD_MB} MB limit."}, status_code=413)
+
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    """Reject oversized uploads from their declared length, before reading the body."""
+    length = request.headers.get("content-length", "")
+    if request.method == "POST" and length.isdigit() and int(length) > MAX_UPLOAD_MB * 1024 * 1024:
+        return too_large()
+    return await call_next(request)
+
+
+def parse_options(fps: str, batch: str, whisper_model: str) -> tuple[float, int]:
+    """Validate form values, raising ValueError with a message the user can act on."""
+    try:
+        fps_value, batch_value = float(fps), int(batch)
+    except ValueError:
+        raise ValueError("fps and batch must be numbers.") from None
+    if not math.isfinite(fps_value) or not 0.1 <= fps_value <= 30:
+        raise ValueError("fps must be between 0.1 and 30.")
+    if not 1 <= batch_value <= 64:
+        raise ValueError("batch must be between 1 and 64.")
+    if whisper_model.split(".")[0].split("-")[0] not in WHISPER_MODELS or re.search(r"[^\w.\-]", whisper_model):
+        raise ValueError(f"Unknown Whisper model: {whisper_model}")
+    return fps_value, batch_value
+
+
 @app.post("/api/submit")
-async def submit_job(
+def submit_job(
     video: UploadFile = File(...),
     video_type: str = Form("general"),
     vision_model: str = Form("qwen3-vl:4b"),
@@ -785,10 +921,19 @@ async def submit_job(
     skip_events: str = Form("0"),
 ):
     """Accept video file upload and launch asynchronous pipeline processing."""
+    safe_name = re.sub(r'[^\w.\-]', '_', video.filename or "video.mp4")
+    try:
+        if Path(safe_name).suffix.lower() not in VIDEO_EXTENSIONS:
+            raise ValueError("Unsupported file type. Use MP4, MOV, MKV, AVI or WebM.")
+        fps_value, batch_value = parse_options(fps, batch, whisper_model)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if (video.size or 0) > MAX_UPLOAD_MB * 1024 * 1024:
+        return too_large()
+
     job_id = str(uuid.uuid4())[:8]
     job_dir = UPLOAD_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r'[^\w.\-]', '_', video.filename or "video.mp4")
     video_path = job_dir / safe_name
     with open(video_path, "wb") as f:
         shutil.copyfileobj(video.file, f)
@@ -799,11 +944,11 @@ async def submit_job(
     }
     opts = {
         "video_type": video_type, "vision_model": vision_model, "whisper_model": whisper_model,
-        "fps": fps, "batch": batch,
+        "fps": fps_value, "batch": batch_value,
         "skip_audio": skip_audio == "1", "skip_vision": skip_vision == "1",
         "skip_events": skip_events == "1",
     }
-    threading.Thread(target=run_pipeline, args=(job_id, str(video_path), opts), daemon=True).start()
+    enqueue(job_id, str(video_path), opts)
     return JSONResponse({"job_id": job_id, "filename": safe_name})
 
 
@@ -813,7 +958,8 @@ async def list_jobs():
     return JSONResponse([{
         "id": jid, "filename": j.get("filename", ""), "status": j.get("status", "queued"),
         "progress": j.get("progress", 0), "created": j.get("created", ""), "last_log": j.get("last_log", ""),
-    } for jid, j in JOBS.items()])
+        "error": j.get("error", ""),
+    } for jid, j in list(JOBS.items())])
 
 
 @app.get("/api/job/{job_id}")
@@ -827,6 +973,21 @@ async def get_job(job_id: str):
         "step": j.get("step", 0), "progress": j.get("progress", 0),
         "created": j.get("created", ""), "last_log": j.get("last_log", ""), "error": j.get("error", ""),
     })
+
+
+@app.delete("/api/job/{job_id}")
+def delete_job(job_id: str):
+    """Delete a job together with its uploaded video, frames and results."""
+    j = JOBS.get(job_id)
+    if not j:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if j.get("status") == "running":
+        return JSONResponse({"error": "This job is still running."}, status_code=409)
+    JOBS.pop(job_id, None)
+    # Remove the record first: if a file is locked (Windows), the job still stays deleted.
+    (UPLOAD_DIR / job_id / "job.json").unlink(missing_ok=True)
+    shutil.rmtree(UPLOAD_DIR / job_id, ignore_errors=True)
+    return JSONResponse({"deleted": job_id})
 
 
 @app.get("/api/job/{job_id}/log")
@@ -878,6 +1039,7 @@ async def view_job(job_id: str):
 
     # ── Processing page ──────────────────────────────────────────────────────
     if j["status"] != "done":
+        failed = j["status"] == "error"
         log_text = "\n".join(j.get("log", [])[-20:])
         pct = j.get("progress", 0)
         step = j.get("step", 0)
@@ -888,12 +1050,19 @@ async def view_job(job_id: str):
             cls = "done" if i < stage else ("active" if i == stage else "")
             check = "✓" if i < stage else str(i)
             steps_html += f'<li class="step-item {cls}"><span class="step-dot">{check}</span><span class="step-label">{label}</span></li>'
+        if failed:
+            status_html = (f'<div class="proc-error">{html.escape(j.get("error") or "Unknown error")}</div>'
+                           '<p class="proc-back"><a href="/">← Back to upload</a></p>')
+        else:
+            status_html = (f'<ol class="step-list">{steps_html}</ol>'
+                           '<div class="prog-bar"><div class="prog-fill"></div></div>'
+                           f'<div class="prog-label">{pct}% complete &nbsp;·&nbsp; page auto-refreshes</div>')
         return HTMLResponse(f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta http-equiv="refresh" content="2">
+  <meta charset="utf-8">{'' if failed else '<meta http-equiv="refresh" content="2">'}
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Processing… – Eavesdropper</title>
+  <title>{'Failed' if failed else 'Processing…'} – Eavesdropper</title>
   {FONT_LINK}
   <style>
     {THEME_CSS}
@@ -919,17 +1088,17 @@ async def view_job(job_id: str):
     .prog-bar{{height:5px;background:var(--bd);border-radius:3px;overflow:hidden;margin-bottom:.7rem}}
     .prog-fill{{height:100%;background:linear-gradient(90deg,var(--mint),var(--mint2),var(--lime));width:{pct}%;transition:width .5s;border-radius:3px}}
     .prog-label{{font-size:.78rem;color:var(--mu);margin-bottom:1.4rem}}
+    .proc-error{{color:var(--danger);font-size:.86rem;line-height:1.5;margin-bottom:1rem;overflow-wrap:anywhere}}
+    .proc-back{{font-size:.82rem;margin-bottom:1.4rem}}
     .log-box{{background:var(--sur2);border:1px solid var(--bd);border-radius:12px;padding:1rem 1.2rem;text-align:left;max-height:220px;overflow-y:auto;font-size:.72rem;color:var(--tx);font-family:'JetBrains Mono',monospace;white-space:pre-wrap}}
   </style>
 </head>
 <body>
   <div class="proc-card">
-    <div class="spinner"></div>
-    <div class="proc-title">Processing video</div>
+    {'' if failed else '<div class="spinner"></div>'}
+    <div class="proc-title">{'Processing failed' if failed else 'Processing video'}</div>
     <div class="proc-file">{html.escape(j['filename'])}</div>
-    <ol class="step-list">{steps_html}</ol>
-    <div class="prog-bar"><div class="prog-fill"></div></div>
-    <div class="prog-label">{pct}% complete &nbsp;·&nbsp; page auto-refreshes</div>
+    {status_html}
     <div class="log-box">{html.escape(log_text)}</div>
   </div>
 </body>
@@ -1016,8 +1185,12 @@ async def view_job(job_id: str):
     if data.get("event_error"):
         events_html = f'<div class="ev-note">Event detection skipped: {html.escape(data["event_error"])}</div>' + events_html
 
+    if data.get("vision_error"):
+        scenes_html = f'<div class="ev-note">{html.escape(data["vision_error"])}</div>' + scenes_html
+
     # Timeline data for JS
-    timeline_data = (json.dumps({"speech": speech_segments, "events": events, "segments": segs})
+    timeline_speech = [{k: s[k] for k in ("start", "end", "text")} for s in speech_segments]
+    timeline_data = (json.dumps({"speech": timeline_speech, "events": events})
                      .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
 
     n_scenes = len(segs)
@@ -1201,7 +1374,7 @@ async def view_job(job_id: str):
     <div class="vid-col">
       <div class="vid-wrap">
         <video id="player" controls preload="metadata">
-          <source src="/video/{job_id}" type="video/mp4">
+          <source src="/video/{job_id}">
           <track kind="subtitles" srclang="en" default src="/api/job/{job_id}/subtitles.vtt">
         </video>
       </div>
@@ -1346,45 +1519,24 @@ async def view_job(job_id: str):
 
 
 @app.get("/video/{job_id}")
-async def serve_video(job_id: str, request: Request):
-    j = JOBS.get(job_id)
-    if not j:
-        return Response(status_code=404)
+def serve_video(job_id: str):
+    """Stream the uploaded video. FileResponse handles HTTP Range requests."""
     job_dir = UPLOAD_DIR / job_id
-    video_path = None
-    for f in job_dir.iterdir():
-        if f.is_file() and f.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm"}:
-            video_path = str(f); break
-    if not video_path:
+    if job_id not in JOBS or not job_dir.is_dir():
         return Response(status_code=404)
-    file_size = os.path.getsize(video_path)
-    mime = mimetypes.guess_type(video_path)[0] or "video/mp4"
-    rh = request.headers.get("range")
-    if rh:
-        start, end = rh.replace("bytes=", "").split("-")
-        start = int(start)
-        end = int(end) if end else min(start + 5_000_000, file_size - 1)
-        def ir():
-            with open(video_path, "rb") as f:
-                f.seek(start); rem = end - start + 1
-                while rem > 0:
-                    c = f.read(min(65536, rem))
-                    if not c: break
-                    rem -= len(c); yield c
-        return StreamingResponse(ir(), status_code=206, headers={
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Accept-Ranges": "bytes", "Content-Length": str(end - start + 1), "Content-Type": mime,
-        })
-    return FileResponse(video_path, media_type=mime)
+    for f in job_dir.iterdir():
+        if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS:
+            return FileResponse(f, media_type=mimetypes.guess_type(f.name)[0] or "video/mp4")
+    return Response(status_code=404)
 
 
 @app.get("/frame/{job_id}/{filename}")
-async def serve_frame(job_id: str, filename: str):
-    j = JOBS.get(job_id)
-    if not j:
+def serve_frame(job_id: str, filename: str):
+    """Serve one extracted frame. Only generated frame names are accepted."""
+    if job_id not in JOBS or not re.fullmatch(r"frame_[0-9]+\.jpg", filename):
         return Response(status_code=404)
-    p = os.path.join(j.get("frames_dir", ""), filename)
-    return FileResponse(p) if os.path.exists(p) else Response(status_code=404)
+    p = UPLOAD_DIR / job_id / "work" / "frames" / filename
+    return FileResponse(p) if p.is_file() else Response(status_code=404)
 
 
 @app.get("/setup", response_class=HTMLResponse)
@@ -1443,8 +1595,11 @@ if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser(description="Eavesdropper Web App")
     p.add_argument("--port", type=int, default=8400)
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="Interface to bind. 0.0.0.0 lets other devices on your network connect.")
+    p.add_argument("--max-upload-mb", type=int, default=MAX_UPLOAD_MB, help="Largest accepted upload in MB")
     args = p.parse_args()
+    MAX_UPLOAD_MB = args.max_upload_mb
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     print(f"\nEavesdropper")
     print(f"   http://localhost:{args.port}\n")
