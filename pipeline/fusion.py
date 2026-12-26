@@ -12,11 +12,16 @@ def merge_streams(
     """Fuse vision captions and transcribed speech into sequential time-aligned video segments."""
     merged = []
     if vision_results:
-        for vr in vision_results:
+        for idx, vr in enumerate(vision_results):
             ts_s, ts_e = vr["timestamp_start"], vr["timestamp_end"]
+            # A scene lasts until the next one starts, so speech in that gap belongs to it.
+            if idx + 1 < len(vision_results):
+                ts_e = max(ts_e, vision_results[idx + 1]["timestamp_start"])
+            else:
+                ts_e = max(ts_e, duration)
             speech_text = " ".join(
                 a["text"] for a in audio_segments
-                if a["end"] >= ts_s - 0.5 and a["start"] <= ts_e + 0.5
+                if a["end"] > ts_s and a["start"] < ts_e
             )
             merged.append({
                 "timestamp_start": ts_s,

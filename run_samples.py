@@ -53,7 +53,8 @@ def process_clip(clip_path: Path, opts: dict) -> dict:
             print(f"Generating visual captions with {vm} (batch={batch_size})...")
             try:
                 vision_results = describe_frames(
-                    frames, audio_segments, model_name=vm, batch_size=batch_size
+                    frames, audio_segments, model_name=vm, batch_size=batch_size,
+                    error_callback=lambda exc: print(f"Caption failed: {exc}"),
                 )
                 print(f"Generated {len(vision_results)} visual scene descriptions")
             except Exception as e:
@@ -116,9 +117,13 @@ def main():
     }
 
     results = []
+    failed = []
     for clip in clips:
-        res = process_clip(clip, opts)
-        results.append(res)
+        try:
+            results.append(process_clip(clip, opts))
+        except Exception as e:
+            print(f"Failed to process {clip.name}: {e}")
+            failed.append(clip.name)
 
     results_dir = Path("samples")
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -126,6 +131,9 @@ def main():
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
     print(f"\nSaved results summary to {out_json}")
+    if failed:
+        print(f"{len(failed)} clip(s) failed: {', '.join(failed)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

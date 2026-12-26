@@ -19,8 +19,30 @@ def fmt_subtitle_time(seconds: float, decimal_separator: str) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{decimal_separator}{milliseconds:03d}"
 
 
+def _word_spans(segment: dict, cues: list[str]) -> list[tuple[float, float]] | None:
+    """Time each cue from Whisper's word timestamps, or return None if they do not line up."""
+    char_times = []
+    for word in segment.get("words") or []:
+        char_times.extend([(word["start"], word["end"])] * len("".join(word["word"].split())))
+
+    lengths = [len("".join(cue.split())) for cue in cues]
+    if not char_times or sum(lengths) != len(char_times):
+        return None
+
+    spans, position = [], 0
+    for length in lengths:
+        start = char_times[position][0]
+        spans.append((start, max(start, char_times[position + length - 1][1])))
+        position += length
+    return spans
+
+
 def build_subtitles(segments: list) -> tuple[str, str, list]:
-    """Generate SubRip (.srt) and WebVTT (.vtt) cues with character-proportional timing."""
+    """Generate SubRip (.srt) and WebVTT (.vtt) cues.
+
+    Cues use word timestamps when a segment has them, and otherwise share the
+    segment's duration in proportion to their character counts.
+    """
     entries = []
     for segment in segments:
         speech = segment.get("text", "").strip()
@@ -28,6 +50,10 @@ def build_subtitles(segments: list) -> tuple[str, str, list]:
             continue
         lines = textwrap.wrap(speech, width=42, break_long_words=True, break_on_hyphens=False)
         cues = ["\n".join(lines[i:i + 2]) for i in range(0, len(lines), 2)]
+        spans = _word_spans(segment, cues)
+        if spans:
+            entries.extend((start, end, cue) for (start, end), cue in zip(spans, cues))
+            continue
         duration = max(0.0, segment["end"] - segment["start"])
         total_chars = sum(max(1, len(cue.replace("\n", ""))) for cue in cues)
         elapsed = 0.0
