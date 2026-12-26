@@ -1,5 +1,6 @@
 """HTTP routes for live camera monitoring."""
 
+import asyncio
 import json
 import os
 import re
@@ -8,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from whisper.tokenizer import LANGUAGES
 
@@ -91,6 +92,24 @@ def stop_camera(camera_id: str):
         return not_found()
     monitor.stop()
     return {"stopping": camera_id}
+
+
+@router.get("/{camera_id}/video")
+async def camera_video(camera_id: str):
+    """Stream the live picture as Motion JPEG, which an <img> element can show."""
+    monitor = MONITORS.get(camera_id)
+    if not monitor or not monitor.recording:
+        return not_found()
+
+    async def frames():
+        shown = 0
+        while monitor.recording:
+            if monitor.preview.number != shown:
+                shown = monitor.preview.number
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + monitor.preview.frame + b"\r\n"
+            await asyncio.sleep(0.05)
+    return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
 
 
 def day(date: str) -> str:

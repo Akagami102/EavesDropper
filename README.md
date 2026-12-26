@@ -313,7 +313,7 @@ Finding incidents in the picture needs [Ollama](https://ollama.com/download) and
 ollama pull qwen3-vl:4b-instruct
 ```
 
-For every clip of roughly 10 seconds, Eavesdropper:
+The page shows the live picture of the selected camera, without sound. For every clip of roughly 10 seconds, Eavesdropper:
 
 1. Transcribes speech, detects sounds and logs both with the time.
 2. Flags alarming sounds (gunshot, scream, breaking glass, alarm) and phrases ("help me", "stop him").
@@ -398,6 +398,7 @@ This trains an optional small classifier that is used when the vision model is o
 | `GET` | `/api/live` | Lists cameras and their status |
 | `POST` | `/api/live` | Starts a camera. JSON: `name`, `source`, optional `whisper_model`, `vision` (`off`, `alerts`, `all`), `vision_model`, `chunk_seconds` |
 | `POST` | `/api/live/{camera_id}/stop` | Stops a camera and keeps its log |
+| `GET` | `/api/live/{camera_id}/video` | Live picture as Motion JPEG, for use in an `<img>` |
 | `GET` | `/api/live/{camera_id}/log?date=YYYY-MM-DD` | One day of records, newest first |
 | `GET` | `/api/live/{camera_id}/transcript.txt?date=YYYY-MM-DD` | Downloads a day's transcript |
 | `GET` | `/api/live/{camera_id}/clips/{filename}` | Plays the clip saved for an alert |

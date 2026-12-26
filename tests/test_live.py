@@ -73,7 +73,11 @@ def test_file_is_recorded_logged_and_alerted(client, clip, tmp_path, monkeypatch
     started = client.post("/api/live", json={"name": "Front Door", "source": str(clip)})
     assert started.json()["id"] == "front-door", started.text
     assert client.post("/api/live", json={"name": "front door", "source": str(clip)}).status_code == 400
+    # Read the live view until the camera finishes, as a browser would.
+    view = client.get("/api/live/front-door/video").content.split(b"--frame")
+    assert len(view) > 5 and view[-1].split(b"\r\n\r\n", 1)[1].startswith(b"\xff\xd8")
     live_routes.MONITORS["front-door"].join(30)
+    assert client.get("/api/live/front-door/video").status_code == 404
     camera = client.get("/api/live").json()["cameras"][0]
     assert camera["status"] == "stopped" and camera["analysed"] == 1 and not camera["error"]
 
@@ -201,6 +205,16 @@ def test_mjpeg_camera_runs_at_real_speed(tmp_path, monkeypatch):
     monitor.join(10)
     server.shutdown()
     assert lengths and lengths[0] == pytest.approx(4, abs=1)
+
+
+def test_preview_splits_frames_across_reads():
+    frames = [b"\xff\xd8one\xff\xd9", b"\xff\xd8two\xff\xd9"]
+    data = b"".join(frames)
+    pipe = type("Pipe", (), {"parts": [data[:4], data[4:8], data[8:], b""],
+                             "read1": lambda self, size: self.parts.pop(0)})()
+    preview = live.Preview()
+    preview.read(pipe)
+    assert list(preview._waiting) == frames
 
 
 @pytest.mark.parametrize("source", ["file:///etc/passwd", "concat:a|b", "/etc/passwd", "missing.mp4", ""])

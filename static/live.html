@@ -35,6 +35,10 @@ button:hover,.btn:hover{border-color:var(--mint);color:var(--tx)}
 .alert p,.rec p{font-size:.82rem;line-height:1.55;margin-top:.25rem;overflow-wrap:anywhere}
 .rec{padding:.7rem 0;border-top:1px solid var(--bd)}
 .time{font:500 .73rem 'JetBrains Mono',monospace;color:var(--lime)}
+.screen{position:relative;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;display:grid;place-items:center}
+.screen img{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+.badge{font-size:.74rem;font-weight:600;color:var(--mu)}
+.badge.live{color:var(--danger)}
 @media(max-width:820px){.grid,.alert{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
@@ -68,6 +72,10 @@ button:hover,.btn:hover{border-color:var(--mint);color:var(--tx)}
     <div class="card"><h2>Cameras</h2><div id="cameras" class="meta">Loading…</div></div>
   </div>
   <div>
+    <div class="card" id="view" hidden>
+      <div class="bar"><h2 id="view-name"></h2><span class="badge" id="view-status"></span></div>
+      <div class="screen"><span class="hint">Waiting for the picture…</span><img id="picture" alt="" hidden></div>
+    </div>
     <div class="card">
       <div class="bar"><h2>Alerts</h2><div><input type="date" id="date" aria-label="Day"></div></div>
       <p class="hint">Alerts are guesses by AI models. Watch the clip before acting on one.</p>
@@ -135,7 +143,7 @@ function renderCameras(cameras) {
     const name = el('button', 'cam-name', c.name);
     name.onclick = () => { selected = c.id; refresh(); };
     top.append(name);
-    if (!['stopped', 'error'].includes(c.status)) {
+    if (['connecting', 'live', 'reconnecting'].includes(c.status)) {
       const stop = el('button', '', 'Stop');
       stop.onclick = async () => { await fetch(`/api/live/${c.id}/stop`, {method: 'POST'}); refresh(); };
       top.append(stop);
@@ -150,6 +158,28 @@ function renderCameras(cameras) {
     return row;
   }));
   if (!cameras.length) box.textContent = 'No cameras yet.';
+}
+
+const picture = $('picture');
+picture.onload = () => { picture.hidden = false; };
+picture.onerror = () => { picture.hidden = true; watching = null; };   // the next refresh tries again
+let watching = null;
+
+function renderView(camera) {
+  const active = camera && ['connecting', 'live', 'reconnecting'].includes(camera.status);
+  $('view').hidden = !active;
+  const id = active ? camera.id : null;
+  if (id !== watching) {
+    watching = id;
+    picture.hidden = true;
+    // A new address each time, because browsers reuse a finished stream.
+    if (id) picture.src = `/api/live/${id}/video?t=${Date.now()}`; else picture.removeAttribute('src');
+  }
+  if (!active) return;
+  $('view-name').textContent = camera.name;
+  picture.alt = `Live picture from ${camera.name}`;
+  $('view-status').textContent = camera.status === 'live' ? '● Live' : camera.status;
+  $('view-status').className = 'badge' + (camera.status === 'live' ? ' live' : '');
 }
 
 function renderRecords(records) {
@@ -202,6 +232,7 @@ async function refresh() {
     if (!selected && cameras.length) selected = cameras[0].id;
     cameraNames = Object.fromEntries(cameras.map(c => [c.id, c.name]));
     renderCameras(cameras);
+    renderView(cameras.find(c => c.id === selected));
     await Promise.all(cameras.filter(c => c.source).map(c => checkNewAlerts(c.id)));
     if (!selected) return renderRecords([]);
     const id = selected, {records} = await getJSON(`/api/live/${id}/log?date=${$('date').value}`);

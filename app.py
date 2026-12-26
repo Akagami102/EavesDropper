@@ -1622,4 +1622,5 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     print(f"\nEavesdropper")
     print(f"   http://localhost:{args.port}\n")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning",
+                timeout_graceful_shutdown=2)  # an open live view would otherwise block Ctrl+C

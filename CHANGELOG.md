@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Live camera monitoring at `/live`: daily transcripts, suspicious-activity alerts with saved clips, and browser or webhook notifications.
+- Live camera monitoring at `/live`: live picture, daily transcripts, suspicious-activity alerts with saved clips, and browser or webhook notifications.
 - `train_anomaly.py`, which trains an optional classifier on footage from your own cameras.
 - Finished jobs survive a restart and can be deleted from the job list.
 - Upload size limit (`--max-upload-mb`) and validation of file type, `fps`, `batch` and Whisper model.

@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +30,7 @@ MAX_BACKLOG = 30           # drop the oldest chunks once analysis falls this far
 STALL_SECONDS = 30         # reconnect when a stream delivers nothing for this long
 NOTIFY_COOLDOWN = 60       # seconds between notifications for the same category
 FPS = 2.0
+PREVIEW_FPS = 10           # frame rate of the picture shown on the page
 MIN_CONFIDENCE = -0.8      # Whisper scores clear speech around -0.3 and guesses below -0.8
 
 
@@ -134,6 +136,35 @@ def _review(frames: list[dict], record: dict, opts: dict) -> float:
     return margin
 
 
+class Preview:
+    """Holds the current picture of a camera for the web page.
+
+    Web streams arrive in bursts of several seconds. Frames are therefore queued as
+    ffmpeg delivers them and shown at a steady rate.
+    """
+
+    def __init__(self):
+        self.frame, self.number = b"", 0
+        self._waiting: deque[bytes] = deque(maxlen=PREVIEW_FPS * 20)
+
+    def read(self, pipe):
+        """Split ffmpeg's MJPEG output into frames until it ends."""
+        buffer = b""
+        while data := pipe.read1(65536):
+            buffer += data
+            *frames, buffer = buffer.split(b"\xff\xd9")     # the JPEG end marker
+            self._waiting.extend(frame + b"\xff\xd9" for frame in frames)
+
+    def play(self, stop: threading.Event):
+        """Show queued frames at normal speed, a little faster when far behind."""
+        while not stop.is_set():
+            if self._waiting:
+                self.frame = self._waiting.popleft()
+                self.number += 1
+            behind = len(self._waiting) > PREVIEW_FPS * 12
+            stop.wait((0.8 if behind else 1) / PREVIEW_FPS)
+
+
 class CameraMonitor:
     """Records and analyses one camera until stopped."""
 
@@ -146,11 +177,17 @@ class CameraMonitor:
         self.status, self.error = "connecting", ""
         self.warning = ""       # what is not working in the latest chunk
         self.analysed = self.skipped = self.unchecked = 0
+        self.preview = Preview()
         self._stop = threading.Event()
         self._recording_done = threading.Event()
         self._session = ""      # chunk prefix ffmpeg is writing right now
         self._last_notified: dict[str, float] = {}
         self._threads: list[threading.Thread] = []
+
+    @property
+    def recording(self) -> bool:
+        """Whether the camera is still being recorded, as opposed to only analysed."""
+        return not self._stop.is_set() and not self._recording_done.is_set()
 
     @property
     def chunks(self) -> Path:
@@ -163,11 +200,14 @@ class CameraMonitor:
         (self.dir / "clips").mkdir(exist_ok=True)
         (self.dir / "camera.json").write_text(json.dumps({"name": self.name}), encoding="utf-8")
         self._threads = [threading.Thread(target=target, daemon=True) for target in (self._record, self._analyse)]
+        threading.Thread(target=self.preview.play, args=(self._recording_done,), daemon=True).start()
         for thread in self._threads:
             thread.start()
 
     def stop(self):
         """Stop recording. The chunk being analysed is finished; later ones are discarded."""
+        if self.recording:
+            self.status = "stopping"
         self._stop.set()
 
     def join(self, timeout: float | None = None):
@@ -195,7 +235,10 @@ class CameraMonitor:
             source = ["-i", self.source]
         return ["ffmpeg", "-nostdin", "-v", "error", *source, "-map", "0:v:0", "-map", "0:a:0?",
                 "-c:v", "copy", "-c:a", "pcm_s16le", "-f", "segment", "-reset_timestamps", "1",
-                "-segment_time", str(self.opts["chunk_seconds"]), str(self.chunks / f"{session}_%06d.mkv")]
+                "-segment_time", str(self.opts["chunk_seconds"]), str(self.chunks / f"{session}_%06d.mkv"),
+                # Second output: small pictures for the live view.
+                "-map", "0:v:0", "-vf", f"fps={PREVIEW_FPS},scale='min(960,iw)':-2", "-c:v", "mjpeg", "-q:v", "5",
+                "-pix_fmt", "yuvj420p", "-f", "image2pipe", "pipe:1"]
 
     def _record(self):
         delay = 2
@@ -204,13 +247,17 @@ class CameraMonitor:
                 self._session = session = str(time.time_ns())
                 with tempfile.TemporaryFile() as errors:
                     process = subprocess.Popen(self._command(session), stdin=subprocess.DEVNULL,
-                                               stdout=subprocess.DEVNULL, stderr=errors)
+                                               stdout=subprocess.PIPE, stderr=errors)
+                    reader = threading.Thread(target=self.preview.read, args=(process.stdout,), daemon=True)
+                    reader.start()
                     try:
                         received, stalled = self._watch(process, session)
                     finally:
                         if process.poll() is None:
                             process.kill()
                         process.wait()
+                        reader.join(5)
+                        process.stdout.close()
                         self._session = ""
                     errors.seek(0)
                     lines = errors.read().decode("utf-8", "replace").strip().splitlines()
@@ -227,6 +274,7 @@ class CameraMonitor:
         except Exception as exc:
             self.error = hide_password(str(exc))
         finally:
+            self.status = "stopping" if self._stop.is_set() else "finishing"
             self._recording_done.set()
 
     def _watch(self, process, session: str) -> tuple[bool, bool]:
@@ -240,7 +288,9 @@ class CameraMonitor:
                 continue
             if size != last_size:
                 last_size, last_change = size, time.monotonic()
-                self.status, self.error = "live", ""
+                self.error = ""
+                if not self._stop.is_set():
+                    self.status = "live"
             elif time.monotonic() - last_change > STALL_SECONDS:
                 return last_size != -1, True
         return last_size != -1, False
