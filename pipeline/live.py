@@ -43,6 +43,17 @@ def check_source(source: str) -> str:
     raise ValueError("Source must be an rtsp:// or http(s):// stream, or an existing video file.")
 
 
+def is_mjpeg(url: str) -> bool:
+    """Tell whether a web stream is Motion JPEG, which carries no timing of its own."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+             "-of", "csv=p=0", url], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.stdout.strip().startswith("mjpeg")
+
+
 def hide_password(text: str) -> str:
     """Remove credentials from any URL inside the text."""
     return re.sub(r"(\w+://)[^/\s]*@", r"\1***@", text)
@@ -177,6 +188,9 @@ class CameraMonitor:
             source = ["-re", "-i", self.source]     # play files at normal speed, like a camera
         elif self.source.lower().startswith("rtsp"):
             source = ["-rtsp_transport", "tcp", "-i", self.source]
+        elif is_mjpeg(self.source):
+            # Without this ffmpeg assumes 25 fps, so slower cameras would play too fast.
+            source = ["-use_wallclock_as_timestamps", "1", "-i", self.source]
         else:
             source = ["-i", self.source]
         return ["ffmpeg", "-nostdin", "-v", "error", *source, "-map", "0:v:0", "-map", "0:a:0?",

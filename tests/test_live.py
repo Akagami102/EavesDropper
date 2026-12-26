@@ -1,5 +1,6 @@
 import http.server
 import threading
+import time
 
 import pytest
 import torch
@@ -163,6 +164,43 @@ def test_slow_live_camera_drops_oldest_chunks(tmp_path):
     monitor._analyse()
     assert monitor.skipped == 2 and done == ["1_000002.mkv"]
     assert "secret" not in str(monitor.snapshot())
+
+
+def test_mjpeg_camera_runs_at_real_speed(tmp_path, monkeypatch):
+    """A 5 fps MJPEG camera must fill a 4-second clip in about 4 seconds, not 20."""
+    picture = tmp_path / "p.jpg"
+    Image.effect_noise((320, 180), 60).convert("RGB").save(picture)
+
+    class Camera(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + picture.read_bytes() + b"\r\n")
+                    time.sleep(0.2)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Camera)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    lengths = []
+    monkeypatch.setattr(live, "analyse_chunk", lambda path, opts, skip=False: lengths.append(
+        live.extract_metadata(str(path))["duration"]) or {"duration": 4, "alerts": [], "errors": []})
+    monitor = live.CameraMonitor("m", f"http://127.0.0.1:{server.server_port}/", tmp_path, {**OPTS, "chunk_seconds": 4})
+    monitor.start()
+    deadline = time.time() + 20
+    while not lengths and time.time() < deadline:
+        time.sleep(0.2)
+    monitor.stop()
+    monitor.join(10)
+    server.shutdown()
+    assert lengths and lengths[0] == pytest.approx(4, abs=1)
 
 
 @pytest.mark.parametrize("source", ["file:///etc/passwd", "concat:a|b", "/etc/passwd", "missing.mp4", ""])
