@@ -29,6 +29,7 @@ MAX_BACKLOG = 30           # drop the oldest chunks once analysis falls this far
 STALL_SECONDS = 30         # reconnect when a stream delivers nothing for this long
 NOTIFY_COOLDOWN = 60       # seconds between notifications for the same category
 FPS = 2.0
+MIN_CONFIDENCE = -0.8      # Whisper scores clear speech around -0.3 and guesses below -0.8
 
 
 def check_source(source: str) -> str:
@@ -84,10 +85,11 @@ def analyse_chunk(path: Path, opts: dict, skip_vision: bool = False) -> dict:
         if info["has_audio"]:
             audio = extract_audio(str(path), Path(temp) / "audio.wav")
             record["sounds"] = stage("sounds", lambda: detect_audio_events(str(audio)), [])
-            segments = stage("speech", lambda: transcribe_audio(audio, opts["whisper_model"]), [])
+            segments = stage("speech", lambda: transcribe_audio(audio, opts["whisper_model"], opts["language"] or None), [])
             # Whisper invents phrases on quiet audio, which is most of what a camera hears.
             record["speech"] = [{key: s[key] for key in ("start", "end", "text")}
-                                for s in segments if s["no_speech_prob"] < 0.6 and s["text"]]
+                                for s in segments
+                                if s["text"] and s["no_speech_prob"] < 0.6 and s["confidence"] > MIN_CONFIDENCE]
             record["alerts"] = anomaly.sound_alerts(record["sounds"]) + anomaly.speech_alerts(record["speech"])
 
         record["motion"] = anomaly.has_motion(frames)
@@ -111,9 +113,8 @@ def _review(frames: list[dict], record: dict, opts: dict) -> float:
     suspicious = margin >= anomaly.SENSITIVITY[opts["sensitivity"]]
     details = {}
     if suspicious or record["alerts"] or opts["vision"] == "describe":
-        speech = " ".join(s["text"] for s in record["speech"])
         try:
-            details = anomaly.describe_clip(grid, model, speech, suspicious)
+            details = anomaly.describe_clip(grid, model, suspicious)
         except Exception as exc:    # never lose an alert because its description failed
             record["errors"].append(f"description: {exc}")
         record["description"] = details.get("description", "")

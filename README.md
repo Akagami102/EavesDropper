@@ -335,7 +335,22 @@ Discord webhook URLs work too. Only the alert text is sent, never video or audio
 
 ### Accuracy
 
-<!--ACCURACY-->
+Measured with `qwen3-vl:4b-instruct` (Q4) in Ollama on 124 ten-second clips from the UCF-Crime test videos, using the same frames and question as the app:
+
+| "Video alerts" setting | Incident clips flagged | Normal clips wrongly flagged |
+|---|---:|---:|
+| More alerts | 33 of 41 (80%) | 1 of 53 |
+| Balanced (default) | 29 of 41 (71%) | 0 of 53 |
+| Only when very sure | 24 of 41 (59%) | 0 of 53 |
+
+- **Shoplifting is mostly missed** (2 of 7 at the default setting). Explosions, fires, road accidents and robberies are caught most often.
+- 53 normal clips are only about 9 minutes of footage, too little to predict false alarms per day. Expect some, and more in busy scenes.
+- Calm clips taken from the crime videos were flagged 11 times out of 30. Some show the moments just before or after the incident.
+- Only videos up to 20 MB were tested, and your camera will differ.
+
+**Speed:** each check took about 28 seconds on a 4-core CPU, and describing an alert takes longer. To check every 10-second clip you need a GPU, otherwise many pictures go unchecked while the transcript continues.
+
+**Memory:** plan for 16 GB of RAM. During long runs Ollama's prompt cache can grow by several GB. To turn it off, set the environment variable `LLAMA_ARG_CACHE_RAM=0` before starting Ollama.
 
 ### Training on your own footage
 

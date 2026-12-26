@@ -172,12 +172,10 @@ def screen_clip(grid: str, model_name: str) -> float:
     return 10.0 if answer == "yes" else -10.0
 
 
-def describe_clip(grid: str, model_name: str, speech: str, suspicious: bool) -> dict:
+def describe_clip(grid: str, model_name: str, suspicious: bool) -> dict:
     """Describe a clip and, when it was flagged, name the kind of incident."""
     fields = {"description": {"type": "string"}}
     prompt = DESCRIBE_PROMPT
-    if speech:
-        prompt += f'\nSpeech heard during the clip: "{speech[:300]}"'
     if suspicious:
         prompt += "\nThe clip was flagged as a possible incident. Also give the category that fits best."
         fields["category"] = {"type": "string", "enum": CATEGORIES}

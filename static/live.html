@@ -49,6 +49,8 @@ button:hover,.btn:hover{border-color:var(--mint);color:var(--tx)}
       <input id="source" name="source" required autocomplete="off" placeholder="rtsp://user:password@192.168.1.20:554/stream">
       <label for="whisper_model">Speech model</label>
       <select id="whisper_model" name="whisper_model"><option>tiny</option><option selected>base</option><option>small</option><option>medium</option></select>
+      <label for="language">Spoken language</label>
+      <select id="language" name="language"><option value="">Detect (less reliable)</option><!--LANGUAGES--></select>
       <label for="vision">Video check (needs Ollama)</label>
       <select id="vision" name="vision">
         <option value="detect">Look for incidents</option>

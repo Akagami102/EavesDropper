@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from whisper.tokenizer import LANGUAGES
 
 from pipeline.live import CameraMonitor, format_transcript, read_log, slug
 
@@ -25,6 +26,7 @@ class CameraRequest(BaseModel):
     name: str
     source: str
     whisper_model: str = Field("base", pattern=r"^(tiny|base|small|medium)(\.en)?$|^turbo$")
+    language: str = Field("", pattern=f"^({'|'.join(LANGUAGES)})?$")
     vision: str = Field("detect", pattern="^(off|detect|describe)$")
     vision_model: str = "qwen3-vl:4b-instruct"
     sensitivity: str = Field("normal", pattern="^(high|normal|low)$")
@@ -72,7 +74,7 @@ def start_camera(request: CameraRequest):
             running = MONITORS.get(slug(request.name))
             if running and is_active(running):
                 raise ValueError("A camera with this name is already running.")
-            opts = request.model_dump(include={"whisper_model", "vision", "vision_model", "sensitivity", "chunk_seconds"})
+            opts = request.model_dump(include={"whisper_model", "language", "vision", "vision_model", "sensitivity", "chunk_seconds"})
             monitor = CameraMonitor(request.name, request.source, RECORDINGS_DIR, opts, WEBHOOK)
             monitor.start()
             MONITORS[monitor.id] = monitor

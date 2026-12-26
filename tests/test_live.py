@@ -10,7 +10,7 @@ import live_routes
 import train_anomaly
 from pipeline import anomaly, live
 
-OPTS = {"whisper_model": "base", "vision": "detect", "vision_model": "x", "sensitivity": "normal",
+OPTS = {"whisper_model": "base", "language": "", "vision": "detect", "vision_model": "x", "sensitivity": "normal",
         "chunk_seconds": 5}
 THEFT = {"category": "theft", "source": "video", "score": 0.9, "reason": "r"}
 REPLIES = {}
@@ -20,9 +20,10 @@ REPLIES = {}
 def fake_models(monkeypatch):
     monkeypatch.setattr(live, "detect_audio_events", lambda path: [
         {"label": "Screaming", "start": 0, "end": 2, "score": 0.8}])
-    monkeypatch.setattr(live, "transcribe_audio", lambda path, model: [
-        {"start": 0, "end": 1, "text": "real words", "no_speech_prob": 0.1},
-        {"start": 1, "end": 2, "text": "Thank you.", "no_speech_prob": 0.9}])
+    monkeypatch.setattr(live, "transcribe_audio", lambda path, model, language: [
+        {"start": 0, "end": 1, "text": "real words", "no_speech_prob": 0.1, "confidence": -0.3},
+        {"start": 1, "end": 2, "text": "Thank you.", "no_speech_prob": 0.9, "confidence": -0.3},
+        {"start": 1, "end": 2, "text": "noise", "no_speech_prob": 0.1, "confidence": -6}])
     monkeypatch.setattr(anomaly, "trained_alert", lambda frames: dict(THEFT))
     REPLIES.update(margin=-5, details='{"description": "A person walks past."}')
     monkeypatch.setattr(anomaly, "ask_ollama", fake_ollama)

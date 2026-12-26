@@ -1549,7 +1549,10 @@ def serve_frame(job_id: str, filename: str):
 def live_page():
     """Render the live camera page."""
     page = (Path(__file__).parent / "static" / "live.html").read_text(encoding="utf-8")
-    return HTMLResponse(page.replace("<!--FONTS-->", FONT_LINK).replace("/*THEME*/", THEME_CSS))
+    languages = "".join(f'<option value="{code}">{name.title()}</option>'
+                        for code, name in sorted(live_routes.LANGUAGES.items(), key=lambda item: item[1]))
+    return HTMLResponse(page.replace("<!--FONTS-->", FONT_LINK).replace("/*THEME*/", THEME_CSS)
+                        .replace("<!--LANGUAGES-->", languages))
 
 
 @app.get("/setup", response_class=HTMLResponse)
