@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Train the suspicious-activity classifier used by live monitoring.
+"""Train an optional suspicious-activity classifier on your own footage.
+
+Live monitoring uses the vision model when it is available and falls back to this.
 
 Expects one folder per class, with normal footage in a folder whose name starts
 with "Normal" (the UCF-Crime layout works as is):
@@ -10,6 +12,10 @@ Videos are cut into 10-second windows, matching the clips scored in live use, an
 linear layer scores each window's mean CLIP embedding. Videos are only labelled as a
 whole, so this is multiple-instance learning: the loss uses each video's most
 suspicious windows. Results are measured on held-out videos.
+
+Use normal and suspicious footage from the SAME cameras. If they come from different
+places, the classifier learns to recognise the place, and the held-out results look
+excellent while it misses real incidents. Training on UCF-Crime does exactly that.
 """
 
 import argparse
@@ -210,6 +216,7 @@ def main():
     args.output.with_suffix(".json").write_text(
         json.dumps({"threshold": threshold, "classes": classes, "test": metrics}, indent=2), encoding="utf-8")
     print(json.dumps(metrics, indent=2))
+    print("These numbers only mean something if every class was filmed by the same cameras.")
     print(f"Saved {args.output}. Restart the app to use it.")
 
 

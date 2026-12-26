@@ -307,13 +307,21 @@ curl -O http://localhost:8400/api/job/<job_id>/data.json
 
 Open `http://localhost:8400/live`, name the camera and enter its address, for example `rtsp://user:password@192.168.1.20:554/stream`. A path to a video file also works and plays at normal speed, which is the easiest way to try it.
 
+Finding incidents in the picture needs [Ollama](https://ollama.com/download) and the instruct version of the model:
+
+```bash
+ollama pull qwen3-vl:4b-instruct
+```
+
 For every clip of roughly 10 seconds, Eavesdropper:
 
 1. Transcribes speech, detects sounds and logs both with the time.
-2. Scores the frames for suspicious activity with CLIP and a small classifier.
-3. Flags alarming sounds (gunshot, scream, breaking glass, alarm) and phrases ("help me", "stop him").
-4. If Ollama is running, asks the vision model to describe the clip and confirm or reject the video match. It cannot reject a sound or speech alert.
+2. Flags alarming sounds (gunshot, scream, breaking glass, alarm) and phrases ("help me", "stop him").
+3. If something moved, shows the vision model six frames and asks whether they show an incident.
+4. Describes the scene for every alert, or for every clip with movement if you choose that option.
 5. Saves the clip when there is an alert, and deletes it otherwise.
+
+Without Ollama, steps 1 and 2 still work and the page says that the picture is not being checked. The same happens when the vision model is slower than the camera: the clip is still transcribed, and the log notes that its picture was not checked.
 
 Everything is stored in `recordings/<camera>/`: one `.jsonl` log per day, plus alert clips. Nothing there is deleted automatically.
 
@@ -335,7 +343,9 @@ Discord webhook URLs work too. Only the alert text is sent, never video or audio
 python train_anomaly.py data/
 ```
 
-`data/` needs one folder per class, with ordinary footage in a folder starting with `Normal`. Each class needs at least 5 videos; use far more in practice. The most useful thing to add is **ordinary footage from your own camera**, because false alarms depend mostly on the scene. The script prints results on held-out videos, and `--false-alarms-per-hour` sets the trade-off between missed incidents and false alarms.
+This trains an optional small classifier that is used when the vision model is off or unavailable. `data/` needs one folder per class, with ordinary footage in a folder starting with `Normal`, and at least 5 videos per class (use far more in practice).
+
+**All classes must be filmed by the same cameras.** Otherwise the classifier learns to tell the places apart instead of spotting incidents, and still reports excellent results. Trained on UCF-Crime it reached 0.96 AUC on held-out videos, yet told incidents from calm moments of the same videos no better than chance. For that reason no trained classifier is included.
 
 ### Before you use it
 
@@ -404,7 +414,7 @@ Eavesdropper/
 │   └── PULL_REQUEST_TEMPLATE.md    # Pull request checklist
 ├── pipeline/
 │   ├── __init__.py                 # Package exports
-│   ├── anomaly.py                  # Suspicious-activity scoring
+│   ├── anomaly.py                  # Incident detection
 │   ├── live.py                     # Camera recording, analysis & logging
 │   ├── asr.py                      # Whisper speech transcription
 │   ├── audio_events.py             # AST sliding-window detection & merging
@@ -420,7 +430,7 @@ Eavesdropper/
 ├── static/                         # Live camera page and bundled fonts
 ├── tests/                          # pytest suite (models are faked)
 ├── live_routes.py                  # Live camera API
-├── train_anomaly.py                # Trains the suspicious-activity classifier
+├── train_anomaly.py                # Trains an optional incident classifier
 ├── app.py                          # FastAPI server, worker threads & web UI
 ├── evaluate.py                     # WER (Whisper tiny/base/small) & t-IoU benchmark
 ├── run_samples.py                  # Headless CLI batch runner
