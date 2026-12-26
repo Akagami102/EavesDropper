@@ -61,14 +61,14 @@ def encode_image(path: str) -> str:
         return base64.b64encode(image.read()).decode()
 
 
-def ask_ollama(payload: bytes) -> str:
-    """Send one generate request to Ollama and return the response text."""
+def ask_ollama(payload: dict) -> dict:
+    """Send one generate request to Ollama and return its reply."""
     req = urllib.request.Request(
-        f"{OLLAMA_URL}/api/generate", data=payload, headers={"Content-Type": "application/json"},
+        f"{OLLAMA_URL}/api/generate", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=180) as resp:
-            return json.loads(resp.read()).get("response", "").strip()
+            return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         # Ollama explains the problem in the body, e.g. "model 'x' not found".
         detail = exc.read().decode("utf-8", "replace")
@@ -111,14 +111,14 @@ def describe_frames(
 
         full_prompt = (f'The speaker is saying: "{speech[:300]}"\n\n{prompt}') if speech else prompt
 
-        payload = json.dumps({
+        payload = {
             "model": model_name,
             "prompt": full_prompt,
             "images": [encode_image(fp_dict["path"])],
             "stream": False,
             "think": False,
             "options": {"num_predict": 300, "repeat_penalty": 1.3},
-        }).encode()
+        }
 
         fn = i + 1
         if progress_callback:
@@ -127,7 +127,7 @@ def describe_frames(
         text = ""
         if failures < MAX_CAPTION_FAILURES:
             try:
-                text = ask_ollama(payload)
+                text = ask_ollama(payload).get("response", "").strip()
                 failures = 0
             except Exception as exc:
                 if not vision_results:

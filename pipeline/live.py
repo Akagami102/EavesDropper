@@ -24,7 +24,8 @@ from pipeline.frames import extract_audio, extract_frames, extract_metadata, run
 
 STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://")
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
-MAX_BACKLOG = 6            # drop the oldest chunks once analysis falls this far behind
+VISION_BACKLOG = 1         # skip the slow vision check while more chunks than this are waiting
+MAX_BACKLOG = 30           # drop the oldest chunks once analysis falls this far behind
 STALL_SECONDS = 30         # reconnect when a stream delivers nothing for this long
 NOTIFY_COOLDOWN = 60       # seconds between notifications for the same category
 FPS = 2.0
@@ -65,11 +66,11 @@ def send_notification(url: str, camera: str, alert: dict):
     urllib.request.urlopen(request, timeout=10).close()
 
 
-def analyse_chunk(path: Path, opts: dict) -> dict:
+def analyse_chunk(path: Path, opts: dict, skip_vision: bool = False) -> dict:
     """Transcribe, describe and score one recorded chunk. Failed stages are listed, not fatal."""
     info = extract_metadata(str(path))
-    record = {"duration": round(info["duration"], 1), "speech": [], "sounds": [], "description": "", "errors": []}
-    candidate = verdict = None
+    record = {"duration": round(info["duration"], 1), "speech": [], "sounds": [], "description": "",
+              "alerts": [], "errors": []}
 
     def stage(name, run, default):
         try:
@@ -87,20 +88,38 @@ def analyse_chunk(path: Path, opts: dict) -> dict:
             # Whisper invents phrases on quiet audio, which is most of what a camera hears.
             record["speech"] = [{key: s[key] for key in ("start", "end", "text")}
                                 for s in segments if s["no_speech_prob"] < 0.6 and s["text"]]
+            record["alerts"] = anomaly.sound_alerts(record["sounds"]) + anomaly.speech_alerts(record["speech"])
 
-        candidate = stage("video", lambda: anomaly.visual_candidate(frames), None)
-        moving = anomaly.motion_level(frames) >= anomaly.MOTION_THRESHOLD
-        record["motion"] = moving
-        others = anomaly.sound_alerts(record["sounds"]) + anomaly.speech_alerts(record["speech"])
-        wanted = opts["vision"] == "all" and moving or opts["vision"] != "off" and (candidate or others)
-        if frames and wanted:
-            speech = " ".join(s["text"] for s in record["speech"])
-            verdict = stage("vision model", lambda: anomaly.review_clip(frames, speech, opts["vision_model"]), None)
-
-    if verdict:
-        record["description"] = verdict["description"]
-    record["alerts"] = anomaly.combine_alerts(candidate, verdict, others)
+        record["motion"] = anomaly.has_motion(frames)
+        margin = None
+        if opts["vision"] != "off" and record["motion"]:
+            if skip_vision:
+                record["video_unchecked"] = True
+            else:
+                margin = stage("vision model", lambda: _review(frames, record, opts), None)
+        if margin is None:      # the vision model's answer wins over the simpler classifier
+            alert = stage("trained classifier", lambda: anomaly.trained_alert(frames), None)
+            if alert:
+                record["alerts"].insert(0, alert)
     return record
+
+
+def _review(frames: list[dict], record: dict, opts: dict) -> float:
+    """Run the vision model on a clip, adding a description and any alert to the record."""
+    model, grid = opts["vision_model"], anomaly.frame_grid(frames)
+    margin = anomaly.screen_clip(grid, model)
+    suspicious = margin >= anomaly.SENSITIVITY[opts["sensitivity"]]
+    details = {}
+    if suspicious or record["alerts"] or opts["vision"] == "describe":
+        speech = " ".join(s["text"] for s in record["speech"])
+        try:
+            details = anomaly.describe_clip(grid, model, speech, suspicious)
+        except Exception as exc:    # never lose an alert because its description failed
+            record["errors"].append(f"description: {exc}")
+        record["description"] = details.get("description", "")
+    if suspicious:
+        record["alerts"].insert(0, anomaly.video_alert(margin, details))
+    return margin
 
 
 class CameraMonitor:
@@ -113,7 +132,8 @@ class CameraMonitor:
         self.dir = root / self.id
         self.opts, self.webhook = opts, webhook
         self.status, self.error = "connecting", ""
-        self.analysed = self.skipped = 0
+        self.warning = ""       # what is not working in the latest chunk
+        self.analysed = self.skipped = self.unchecked = 0
         self._stop = threading.Event()
         self._recording_done = threading.Event()
         self._session = ""      # chunk prefix ffmpeg is writing right now
@@ -146,7 +166,7 @@ class CameraMonitor:
     def snapshot(self) -> dict:
         """Return state for the UI, without credentials."""
         return {"id": self.id, "name": self.name, "source": hide_password(self.source), "status": self.status,
-                "error": self.error, "analysed": self.analysed, "skipped": self.skipped,
+                "error": self.error, "warning": self.warning, "unchecked": self.unchecked, "analysed": self.analysed, "skipped": self.skipped,
                 "backlog": len(self._finished_chunks())}
 
     # ── Recording ──
@@ -235,15 +255,16 @@ class CameraMonitor:
                     self._log({"time": self._time(chunk.stat().st_mtime), "skipped": True})
                     chunk.unlink()
                 chunks = chunks[-MAX_BACKLOG:]
-            self._process(chunks[0])
+            # A slow vision model must not cost the transcript, so skip it while behind.
+            self._process(chunks[0], skip_vision=not self.is_file and len(chunks) > VISION_BACKLOG + 1)
         self._recording_done.wait()
         shutil.rmtree(self.chunks, ignore_errors=True)
         self.status = "error" if self.error and not self._stop.is_set() else "stopped"
 
-    def _process(self, chunk: Path):
+    def _process(self, chunk: Path, skip_vision: bool = False):
         ended = chunk.stat().st_mtime
         try:
-            record = analyse_chunk(chunk, self.opts)
+            record = analyse_chunk(chunk, self.opts, skip_vision)
         except Exception as exc:
             record = {"duration": 0, "speech": [], "sounds": [], "description": "", "alerts": [], "errors": [str(exc)]}
         record["time"] = self._time(ended - record["duration"])
@@ -254,6 +275,8 @@ class CameraMonitor:
             self._notify(alert, record)
         chunk.unlink(missing_ok=True)
         self._log(record)
+        self.warning = "; ".join(record["errors"])
+        self.unchecked += bool(record.get("video_unchecked"))
         self.analysed += 1
 
     @staticmethod
@@ -311,6 +334,8 @@ def format_transcript(records: list[dict]) -> str:
         lines.append(f"[{record['time']}]")
         if record.get("skipped"):
             lines.append("  (not analysed: the computer could not keep up)")
+        if record.get("video_unchecked"):
+            lines.append("  (picture not checked: the vision model could not keep up)")
         if record.get("description"):
             lines.append(f"  Scene: {record['description']}")
         lines.extend(f"  Speech +{s['start']:.1f}s: {s['text']}" for s in record.get("speech", []))

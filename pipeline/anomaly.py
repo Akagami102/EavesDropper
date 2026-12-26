@@ -1,41 +1,27 @@
 """Suspicious-activity scoring for live footage from frames, sounds and speech."""
 
+import base64
+import io
 import json
+import math
 import re
 from pathlib import Path
 
 import torch
 from PIL import Image
 
-from pipeline.visual import CLIP_BATCH, CLIP_MODEL, encode_image, get_clip, ask_ollama
+from pipeline.visual import CLIP_BATCH, CLIP_MODEL, ask_ollama, get_clip
 
 HEAD_PATH = Path(__file__).resolve().parent.parent / "models" / "anomaly_head.pt"
-ZERO_SHOT_THRESHOLD = 0.5
-MOTION_THRESHOLD = 1.5     # mean grey-level change (0-255) that counts as movement
 NORMAL = "normal"
+CATEGORIES = ["theft", "shoplifting", "robbery", "break-in", "fighting", "shooting", "vandalism",
+              "fire", "explosion", "accident", "person down", "other"]
 
-# Used until a trained head exists. Each category's score is the sum over its prompts.
-PROMPTS = {
-    NORMAL: [
-        "security camera footage of an empty place",
-        "security camera footage of people walking normally",
-        "security camera footage of people standing and talking",
-        "security camera footage of a customer shopping in a store",
-        "security camera footage of cars in normal traffic",
-        "a person talking to the camera",
-        "an ordinary everyday scene",
-    ],
-    "theft": [
-        "security camera footage of a person stealing and hiding an item",
-        "security camera footage of a thief snatching a bag",
-    ],
-    "robbery": ["security camera footage of an armed robber pointing a gun"],
-    "break-in": ["security camera footage of a burglar in a mask forcing a door or window open"],
-    "fighting": ["security camera footage of people fighting and punching each other"],
-    "vandalism": ["security camera footage of a person smashing property"],
-    "fire": ["security camera footage of flames and smoke from a fire"],
-    "person down": ["security camera footage of an injured person collapsed on the ground"],
-}
+# Movement: at least this share of a 64x36 thumbnail changed by more than this many grey levels.
+MOTION_GREY, MOTION_SHARE = 12, 0.003
+
+# How far the vision model must favour "Yes" over "No" (log-probability gap) to raise an alert.
+SENSITIVITY = {"high": -2.0, "normal": 0.0, "low": 3.0}
 
 # AudioSet labels that matter on their own, wherever the camera is pointing.
 SOUND_ALERTS = {
@@ -48,19 +34,19 @@ SPEECH_ALERT = re.compile(
     r"\b(help me|somebody help|call the (?:police|cops)|call 911|thief|stop him|stop her|"
     r"he has a gun|she has a gun|give me (?:the|your) money|hands up|i'?ll kill you)\b", re.IGNORECASE)
 
-VERDICT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "description": {"type": "string"},
-        "suspicious": {"type": "boolean"},
-        "category": {"type": "string", "enum": [name for name in PROMPTS if name != NORMAL] + ["other", "none"]},
-        "reason": {"type": "string"},
-    },
-    "required": ["description", "suspicious", "category", "reason"],
-}
+SCREEN_PROMPT = (
+    "This image is a grid of 6 frames from one 10-second security camera clip, in time order from left to "
+    "right, then top to bottom. Does the clip show a crime, violence, theft, shoplifting, a break-in, "
+    "vandalism, a fire, an explosion or an accident happening? Ordinary activity does not count. "
+    "Answer Yes or No."
+)
+DESCRIBE_PROMPT = (
+    "This image is a grid of 6 frames from one 10-second security camera clip, in time order from left to "
+    "right, then top to bottom. Describe the scene in 2 or 3 sentences as one event, without mentioning the "
+    "grid: who is there, what they look like, what they do and what they handle. Say only what is visible."
+)
 
 _head = None
-_text_features = None
 
 
 def embed_images(paths: list[str]) -> torch.Tensor:
@@ -76,14 +62,6 @@ def embed_images(paths: list[str]) -> torch.Tensor:
             features = model.get_image_features(**processor(images=images, return_tensors="pt"))
         parts.append(features / features.norm(dim=-1, keepdim=True))
     return torch.cat(parts)
-
-
-def pool_top(frame_logits: torch.Tensor) -> torch.Tensor:
-    """Average each class over its strongest eighth of frames.
-
-    An incident usually fills only part of a clip, so a plain mean would dilute it.
-    """
-    return frame_logits.topk(max(1, len(frame_logits) // 8), dim=0).values.mean(dim=0)
 
 
 def window_logits(windows: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
@@ -109,36 +87,18 @@ def load_head(path: Path = HEAD_PATH) -> dict | None:
     return _head
 
 
-def zero_shot_scores(embeddings: torch.Tensor) -> dict[str, float]:
-    """Score a clip by comparing frames with the text prompts."""
-    global _text_features
-    model, processor = get_clip()
-    if _text_features is None:
-        prompts = [prompt for group in PROMPTS.values() for prompt in group]
-        with torch.no_grad():
-            features = model.get_text_features(**processor(text=prompts, return_tensors="pt", padding=True))
-        _text_features = features / features.norm(dim=-1, keepdim=True)
-    probabilities = (100 * embeddings @ _text_features.T).softmax(dim=1)
-    grouped = torch.stack([part.sum(dim=1) for part in
-                           probabilities.split([len(group) for group in PROMPTS.values()], dim=1)], dim=1)
-    return dict(zip(PROMPTS, pool_top(grouped).tolist()))
-
-
-def visual_candidate(frames: list[dict]) -> dict | None:
-    """Return the most likely suspicious category if it passes the threshold."""
-    if not frames:
-        return None
-    embeddings = embed_images([frame["path"] for frame in frames])
+def trained_alert(frames: list[dict]) -> dict | None:
+    """Score a clip with the user's own trained classifier. Does nothing if there is none."""
     head = load_head()
-    scores = head_scores(head, embeddings) if head else zero_shot_scores(embeddings)
-    threshold = head["threshold"] if head else ZERO_SHOT_THRESHOLD
-    category = max((name for name in scores if name != NORMAL), key=scores.get)
-    # The trained threshold applies to the total suspicious probability, as in training.
-    score = 1 - scores[NORMAL] if head else scores[category]
-    if score < threshold:
+    if head is None or not frames:
         return None
+    scores = head_scores(head, embed_images([frame["path"] for frame in frames]))
+    score = 1 - scores[NORMAL]
+    if score < head["threshold"]:
+        return None
+    category = max((name for name in scores if name != NORMAL), key=scores.get)
     return {"category": category, "source": "video", "score": round(score, 3),
-            "reason": "Matched by the trained model" if head else "Matched by zero-shot CLIP"}
+            "reason": "Matched by your trained classifier"}
 
 
 def sound_alerts(events: list[dict]) -> list[dict]:
@@ -161,49 +121,76 @@ def speech_alerts(segments: list[dict]) -> list[dict]:
     return []
 
 
-def motion_level(frames: list[dict]) -> float:
-    """Return the largest mean grey-level change between neighbouring frames."""
-    previous, level = None, 0.0
+def has_motion(frames: list[dict]) -> bool:
+    """Tell whether anything moved, including a small figure in part of the picture."""
+    previous = None
     for frame in frames:
         with Image.open(frame["path"]) as image:
-            current = torch.frombuffer(bytearray(image.convert("L").resize((64, 36)).tobytes()), dtype=torch.uint8).float()
-        if previous is not None:
-            level = max(level, float((current - previous).abs().mean()))
+            grey = image.convert("L").resize((64, 36), Image.Resampling.BOX).tobytes()
+        current = torch.frombuffer(bytearray(grey), dtype=torch.uint8).float()
+        if previous is not None and ((current - previous).abs() > MOTION_GREY).float().mean() >= MOTION_SHARE:
+            return True
         previous = current
-    return level
+    return False
 
 
-def review_clip(frames: list[dict], speech: str, model_name: str) -> dict:
-    """Ask the Ollama vision model to describe a clip and judge whether it is suspicious."""
-    step = max(1, len(frames) // 4)
-    chosen = frames[step // 2::step][:4]
-    prompt = (
-        "These frames are in time order from one security camera clip. Describe in detail what people do: "
-        "appearance, actions, objects handled. Then decide whether it shows theft, robbery, a break-in, "
-        "fighting, vandalism, fire, a person down or another danger. Ordinary activity is not suspicious; "
-        "say suspicious only when it is visible in the frames."
-    )
+def frame_grid(frames: list[dict]) -> str:
+    """Tile six evenly spaced frames into one base64 JPEG.
+
+    Ollama spends about 1,000 tokens on every image, so separate frames would
+    overflow its default 4,096-token context.
+    """
+    chosen = [frames[min(len(frames) - 1, int((i + 0.5) * len(frames) / 6))] for i in range(6)]
+    sheet = None
+    for i, frame in enumerate(chosen):
+        with Image.open(frame["path"]) as image:
+            tile = image.convert("RGB")
+        if sheet is None:
+            size = (426, max(1, round(426 * tile.height / tile.width)))
+            sheet = Image.new("RGB", (size[0] * 3, size[1] * 2))
+        sheet.paste(tile.resize(size), (i % 3 * size[0], i // 3 * size[1]))
+    buffer = io.BytesIO()
+    sheet.save(buffer, "JPEG", quality=90)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def screen_clip(grid: str, model_name: str) -> float:
+    """Ask whether the clip shows an incident. Returns the log-probability gap between Yes and No."""
+    reply = ask_ollama({
+        "model": model_name, "prompt": SCREEN_PROMPT, "images": [grid], "stream": False, "think": False,
+        "logprobs": True, "top_logprobs": 20, "options": {"num_predict": 1, "temperature": 0},
+    })
+    scores = {}
+    for option in ((reply.get("logprobs") or [{}])[0].get("top_logprobs") or []):
+        scores.setdefault(option["token"].strip().lower(), option["logprob"])
+    if "yes" in scores or "no" in scores:
+        return scores.get("yes", -20.0) - scores.get("no", -20.0)
+    # Older Ollama versions return no probabilities, so only the answer itself is known.
+    answer = reply.get("response", "").strip().lower()
+    if answer not in ("yes", "no"):
+        raise ValueError(f"{model_name} did not answer Yes or No. Try qwen3-vl:4b-instruct.")
+    return 10.0 if answer == "yes" else -10.0
+
+
+def describe_clip(grid: str, model_name: str, speech: str, suspicious: bool) -> dict:
+    """Describe a clip and, when it was flagged, name the kind of incident."""
+    fields = {"description": {"type": "string"}}
+    prompt = DESCRIBE_PROMPT
     if speech:
-        prompt += f'\nSpeech heard in the clip: "{speech[:300]}"'
-    reply = json.loads(ask_ollama(json.dumps({
-        "model": model_name, "prompt": prompt, "images": [encode_image(f["path"]) for f in chosen],
-        "stream": False, "think": False, "format": VERDICT_SCHEMA,
-        "options": {"num_predict": 500, "temperature": 0},
-    }).encode()))
-    if not isinstance(reply.get("suspicious"), bool):
-        raise ValueError("The vision model returned an unusable verdict.")
-    return {key: reply.get(key, "") for key in VERDICT_SCHEMA["properties"]}
+        prompt += f'\nSpeech heard during the clip: "{speech[:300]}"'
+    if suspicious:
+        prompt += "\nThe clip was flagged as a possible incident. Also give the category that fits best."
+        fields["category"] = {"type": "string", "enum": CATEGORIES}
+    reply = ask_ollama({
+        "model": model_name, "prompt": prompt, "images": [grid], "stream": False, "think": False,
+        "format": {"type": "object", "properties": fields, "required": list(fields)},
+        "options": {"num_predict": 400, "temperature": 0},
+    })
+    return json.loads(reply.get("response", ""))
 
 
-def combine_alerts(candidate: dict | None, verdict: dict | None, others: list[dict]) -> list[dict]:
-    """Merge the detectors: the vision model may overrule video candidates, never sound or speech."""
-    alerts = [{**alert, "verified": False} for alert in others]
-    if verdict and verdict["suspicious"]:
-        category = verdict["category"]
-        if category in ("none", ""):
-            category = candidate["category"] if candidate else "other"
-        alerts.insert(0, {"category": category, "source": "video", "verified": True,
-                          "score": candidate["score"] if candidate else None, "reason": verdict["reason"]})
-    elif candidate and not verdict:
-        alerts.insert(0, {**candidate, "verified": False})
-    return alerts
+def video_alert(margin: float, details: dict) -> dict:
+    """Build the alert for a clip the vision model flagged."""
+    return {"category": details.get("category", "other"), "source": "video",
+            "score": round(1 / (1 + math.exp(-margin)), 3),
+            "reason": details.get("description") or "Flagged by the vision model"}

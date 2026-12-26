@@ -65,7 +65,7 @@ def test_captions_survive_a_late_failure_but_not_an_early_one(tmp_path, monkeypa
         reply = next(replies)
         if isinstance(reply, Exception):
             raise reply
-        return reply
+        return {"response": reply}
     monkeypatch.setattr(visual, "ask_ollama", ask)
     errors = []
     result = visual.describe_frames(make_frames(tmp_path, 3), [], batch_size=1, error_callback=errors.append)

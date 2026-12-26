@@ -3,14 +3,17 @@ import threading
 
 import pytest
 import torch
+from PIL import Image
 from conftest import SAMPLE
 
 import live_routes
 import train_anomaly
 from pipeline import anomaly, live
 
-OPTS = {"whisper_model": "base", "vision": "alerts", "vision_model": "x", "chunk_seconds": 5}
+OPTS = {"whisper_model": "base", "vision": "detect", "vision_model": "x", "sensitivity": "normal",
+        "chunk_seconds": 5}
 THEFT = {"category": "theft", "source": "video", "score": 0.9, "reason": "r"}
+REPLIES = {}
 
 
 @pytest.fixture(autouse=True)
@@ -20,9 +23,18 @@ def fake_models(monkeypatch):
     monkeypatch.setattr(live, "transcribe_audio", lambda path, model: [
         {"start": 0, "end": 1, "text": "real words", "no_speech_prob": 0.1},
         {"start": 1, "end": 2, "text": "Thank you.", "no_speech_prob": 0.9}])
-    monkeypatch.setattr(anomaly, "visual_candidate", lambda frames: dict(THEFT))
-    monkeypatch.setattr(anomaly, "review_clip", lambda *a: {
-        "description": "A person walks past.", "suspicious": False, "category": "none", "reason": ""})
+    monkeypatch.setattr(anomaly, "trained_alert", lambda frames: dict(THEFT))
+    REPLIES.update(margin=-5, details='{"description": "A person walks past."}')
+    monkeypatch.setattr(anomaly, "ask_ollama", fake_ollama)
+
+
+def fake_ollama(payload):
+    if isinstance(REPLIES["margin"], Exception):
+        raise REPLIES["margin"]
+    if "format" in payload:
+        return {"response": REPLIES["details"]}
+    return {"response": "No", "logprobs": [{"top_logprobs": [
+        {"token": "Yes", "logprob": REPLIES["margin"] - 1}, {"token": "No", "logprob": -1}]}]}
 
 
 @pytest.fixture
@@ -66,7 +78,7 @@ def test_file_is_recorded_logged_and_alerted(client, clip, tmp_path, monkeypatch
     record = client.get("/api/live/front-door/log").json()["records"][0]
     assert [s["text"] for s in record["speech"]] == ["real words"]
     assert record["description"] == "A person walks past."
-    # The vision model rejected the video match, but cannot overrule a sound.
+    # The vision model overrules the trained classifier, but not a sound.
     assert [a["category"] for a in record["alerts"]] == ["screaming"]
     assert client.get(f"/api/live/front-door/clips/{record['clip']}").headers["content-type"] == "video/mp4"
     assert "ALERT screaming" in client.get("/api/live/front-door/transcript.txt").text
@@ -74,13 +86,60 @@ def test_file_is_recorded_logged_and_alerted(client, clip, tmp_path, monkeypatch
     assert not (tmp_path / "rec" / "front-door" / "incoming").exists()
 
 
-def test_failed_stage_is_reported_and_alert_kept(clip, monkeypatch):
-    def offline(*args):
-        raise RuntimeError("Ollama offline")
-    monkeypatch.setattr(anomaly, "review_clip", offline)
+def categories(record):
+    return [alert["category"] for alert in record["alerts"]]
+
+
+def test_without_ollama_other_detectors_still_work(clip):
+    REPLIES["margin"] = RuntimeError("Ollama offline")
     record = live.analyse_chunk(clip, OPTS)
     assert record["errors"] == ["vision model: Ollama offline"]
-    assert record["alerts"][0]["category"] == "theft" and not record["alerts"][0]["verified"]
+    assert categories(record) == ["theft", "screaming"] and record["speech"]
+
+
+def test_vision_model_raises_an_alert(clip):
+    REPLIES.update(margin=6, details='{"description": "Two men fight.", "category": "fighting"}')
+    record = live.analyse_chunk(clip, OPTS)
+    assert categories(record) == ["fighting", "screaming"]
+    assert record["alerts"][0]["reason"] == "Two men fight." and record["alerts"][0]["score"] > 0.99
+
+
+def test_alert_survives_a_broken_description(clip):
+    REPLIES.update(margin=6, details='{"descr')
+    record = live.analyse_chunk(clip, OPTS)
+    assert categories(record) == ["other", "screaming"] and record["errors"][0].startswith("description")
+
+
+def test_sensitivity(clip):
+    REPLIES["margin"] = (anomaly.SENSITIVITY["normal"] + anomaly.SENSITIVITY["low"]) / 2
+    found = {level: len(live.analyse_chunk(clip, {**OPTS, "sensitivity": level})["alerts"])
+             for level in ("high", "normal", "low")}
+    assert found == {"high": 2, "normal": 2, "low": 1}
+
+
+def test_transcript_is_kept_when_the_vision_model_is_too_slow(clip):
+    record = live.analyse_chunk(clip, OPTS, skip_vision=True)
+    assert record["video_unchecked"] and record["speech"] and not record["description"]
+
+
+def test_old_ollama_without_probabilities(monkeypatch):
+    for answer, positive in (("Yes", True), ("No", False)):
+        monkeypatch.setattr(anomaly, "ask_ollama", lambda payload: {"response": answer})
+        assert (anomaly.screen_clip("", "m") > 0) is positive
+    monkeypatch.setattr(anomaly, "ask_ollama", lambda payload: {"response": ""})
+    with pytest.raises(ValueError, match="did not answer"):
+        anomaly.screen_clip("", "m")
+
+
+def test_motion_sees_a_small_figure(tmp_path):
+    def frame(name, box):
+        image = Image.new("RGB", (640, 360), (90, 90, 90))
+        if box:
+            image.paste((200, 200, 200), box)
+        image.save(tmp_path / name)
+        return {"path": str(tmp_path / name)}
+    empty, person = frame("a.jpg", None), frame("b.jpg", (300, 150, 330, 230))
+    assert anomaly.has_motion([empty, person]) and not anomaly.has_motion([empty, empty])
 
 
 def test_repeat_alerts_notify_once(tmp_path, monkeypatch):
@@ -99,7 +158,7 @@ def test_slow_live_camera_drops_oldest_chunks(tmp_path):
     for i in range(live.MAX_BACKLOG + 2):
         (monitor.chunks / f"1_{i:06d}.mkv").write_bytes(b"")
     done = []
-    monitor._process = lambda chunk: (done.append(chunk.name), monitor.stop(), monitor._recording_done.set())
+    monitor._process = lambda chunk, skip_vision: (done.append(chunk.name), monitor.stop(), monitor._recording_done.set())
     monitor._analyse()
     assert monitor.skipped == 2 and done == ["1_000002.mkv"]
     assert "secret" not in str(monitor.snapshot())
@@ -121,14 +180,6 @@ def test_unknown_or_unsafe_paths(client, tmp_path, monkeypatch):
     ("Somebody help me!", 1), ("Stop him, thief!", 1), ("Can you help me with this form", 1), ("nice weather", 0)])
 def test_speech_alerts(text, expected):
     assert len(anomaly.speech_alerts([{"text": text}])) == expected
-
-
-def test_combining_verdicts():
-    yes = {"suspicious": True, "category": "none", "reason": "hides item"}
-    no = {"suspicious": False, "category": "none", "reason": ""}
-    assert anomaly.combine_alerts(THEFT, yes, [])[0] == {**THEFT, "reason": "hides item", "verified": True}
-    assert anomaly.combine_alerts(THEFT, no, []) == []
-    assert anomaly.combine_alerts(None, None, []) == []
 
 
 def test_training_learns_and_round_trips(tmp_path, monkeypatch):

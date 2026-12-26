@@ -25,8 +25,9 @@ class CameraRequest(BaseModel):
     name: str
     source: str
     whisper_model: str = Field("base", pattern=r"^(tiny|base|small|medium)(\.en)?$|^turbo$")
-    vision: str = Field("alerts", pattern="^(off|alerts|all)$")
-    vision_model: str = "qwen3-vl:4b"
+    vision: str = Field("detect", pattern="^(off|detect|describe)$")
+    vision_model: str = "qwen3-vl:4b-instruct"
+    sensitivity: str = Field("normal", pattern="^(high|normal|low)$")
     chunk_seconds: int = Field(10, ge=4, le=60)
 
 
@@ -71,7 +72,7 @@ def start_camera(request: CameraRequest):
             running = MONITORS.get(slug(request.name))
             if running and is_active(running):
                 raise ValueError("A camera with this name is already running.")
-            opts = request.model_dump(include={"whisper_model", "vision", "vision_model", "chunk_seconds"})
+            opts = request.model_dump(include={"whisper_model", "vision", "vision_model", "sensitivity", "chunk_seconds"})
             monitor = CameraMonitor(request.name, request.source, RECORDINGS_DIR, opts, WEBHOOK)
             monitor.start()
             MONITORS[monitor.id] = monitor

@@ -49,12 +49,17 @@ button:hover,.btn:hover{border-color:var(--mint);color:var(--tx)}
       <input id="source" name="source" required autocomplete="off" placeholder="rtsp://user:password@192.168.1.20:554/stream">
       <label for="whisper_model">Speech model</label>
       <select id="whisper_model" name="whisper_model"><option>tiny</option><option selected>base</option><option>small</option><option>medium</option></select>
-      <label for="vision">Scene descriptions (Ollama)</label>
+      <label for="vision">Video check (needs Ollama)</label>
       <select id="vision" name="vision">
-        <option value="alerts">Check possible alerts only</option>
-        <option value="all">Describe every clip with movement (slow)</option>
-        <option value="off">Off</option></select>
-      <label for="vision_model">Ollama model</label><input id="vision_model" name="vision_model" value="qwen3-vl:4b">
+        <option value="detect">Look for incidents</option>
+        <option value="describe">Look for incidents and describe everything (slow)</option>
+        <option value="off">Off, sound and speech only</option></select>
+      <label for="sensitivity">Video alerts</label>
+      <select id="sensitivity" name="sensitivity">
+        <option value="high">More alerts, more false alarms</option>
+        <option value="normal" selected>Balanced</option>
+        <option value="low">Only when very sure</option></select>
+      <label for="vision_model">Ollama model</label><input id="vision_model" name="vision_model" value="qwen3-vl:4b-instruct">
       <button class="primary">Start monitoring</button>
       <div class="err" id="form-error" role="alert"></div>
     </form>
@@ -137,8 +142,9 @@ function renderCameras(cameras) {
     if (c.analysed !== undefined) detail += `, ${c.analysed} clips analysed`;
     if (c.backlog) detail += `, ${c.backlog} waiting`;
     if (c.skipped) detail += `, ${c.skipped} skipped because this computer is too slow`;
+    if (c.unchecked) detail += `, ${c.unchecked} without a video check because the vision model is too slow here`;
     row.append(top, el('div', 'meta', detail));
-    if (c.error) row.append(el('div', 'err', c.error));
+    if (c.error || c.warning) row.append(el('div', 'err', c.error || c.warning));
     return row;
   }));
   if (!cameras.length) box.textContent = 'No cameras yet.';
@@ -155,7 +161,7 @@ function renderRecords(records) {
     }
     const score = a.score == null ? '' : `, score ${a.score.toFixed(2)}`;
     text.append(el('b', '', a.category), el('div', 'time', a.time), el('p', '', a.reason),
-      el('div', 'meta', `From ${a.source}${score}${a.verified ? ', confirmed by the vision model' : ', not verified'}`));
+      el('div', 'meta', `From ${a.source}${score}`));
     row.append(media, text);
     return row;
   }));
@@ -165,6 +171,7 @@ function renderRecords(records) {
     const row = el('div', 'rec');
     row.append(el('div', 'time', r.time));
     if (r.skipped) row.append(el('p', 'hint', 'Not analysed: this computer could not keep up.'));
+    if (r.video_unchecked) row.append(el('p', 'hint', 'Picture not checked: the vision model could not keep up.'));
     if (r.description) row.append(el('p', '', r.description));
     if (r.speech?.length) row.append(el('p', '', '“' + r.speech.map(s => s.text).join(' ') + '”'));
     if (r.sounds?.length) row.append(el('p', 'hint', 'Sounds: ' + [...new Set(r.sounds.map(s => s.label))].join(', ')));
