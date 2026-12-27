@@ -362,6 +362,28 @@ This trains an optional small classifier that is used when the vision model is o
 
 **All classes must be filmed by the same cameras.** Otherwise the classifier learns to tell the places apart instead of spotting incidents, and still reports excellent results. Trained on UCF-Crime it reached 0.96 AUC on held-out videos, yet told incidents from calm moments of the same videos no better than chance. For that reason no trained classifier is included.
 
+### Trying it with London street cameras
+
+No camera at hand? `tfl_camera.py` plays public street cameras from Transport for London (TfL). It needs an internet connection. With the app running, open a second terminal:
+
+```bash
+python tfl_camera.py                        # Piccadilly Circus
+python tfl_camera.py --find "oxford st"     # list cameras and their ids
+python tfl_camera.py --camera 00001.08858   # another camera
+```
+
+TfL publishes a clip of about 10 seconds every few minutes, not a continuous stream, so the picture disappears between clips. Descriptions stay in the transcript. Stop the script with Ctrl+C: the page's Stop button only ends the current clip.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--camera` | `00001.07450` | TfL camera id |
+| `--find` | – | List cameras whose name contains this text, then exit |
+| `--vision` | `describe` | `off`, `detect` (incidents only) or `describe` |
+| `--clips` | `0` | Stop after this many clips; `0` means never |
+| `--app` | `http://localhost:8400` | Address of the running app |
+
+**Credit:** Powered by TfL Open Data. Contains OS data © Crown copyright and database rights 2016 and Geomni UK Map data © and database rights [2019]. The clips are covered by [TfL's licence](https://tfl.gov.uk/corporate/terms-and-conditions/transport-data-service), not by this project's MIT License. Keep this credit wherever you show or share them. The licence does not cover personal data, so do not use the clips to identify people.
+
 ### Before you use it
 
 - Treat alerts as a prompt to look at the clip, never as proof that someone did something.
@@ -446,6 +468,7 @@ Eavesdropper/
 ├── static/                         # Live camera page and bundled fonts
 ├── tests/                          # pytest suite (models are faked)
 ├── live_routes.py                  # Live camera API
+├── tfl_camera.py                   # Plays public London street cameras on the live page
 ├── train_anomaly.py                # Trains an optional incident classifier
 ├── app.py                          # FastAPI server, worker threads & web UI
 ├── evaluate.py                     # WER (Whisper tiny/base/small) & t-IoU benchmark
@@ -569,6 +592,8 @@ Contributions are welcome—especially documentation improvements, bug fixes, au
 ## License
 
 This project is licensed under the [MIT License](LICENSE). Copyright (c) 2026 Aditya.
+
+Street camera clips played by `tfl_camera.py` are not part of this project: [see the credit and licence](#trying-it-with-london-street-cameras).
 
 ---
 
